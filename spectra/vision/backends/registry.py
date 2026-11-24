@@ -98,6 +98,38 @@ BACKENDS: dict[str, BackendSpec] = {
         uv_extras=("mapanything",),
         venv=".venv-mapanything",
     ),
+    # Pairwise models + DUSt3R global alignment: code cloned in the repo (as
+    # MASt3R), same packages as MASt3R -> they share its environment.
+    "dust3r": BackendSpec(
+        name="dust3r",
+        module="spectra.vision.backends.dust3r_backend",
+        variant_key=("variant", "conditioning"),
+        default_variant=("512_dpt", "none"),
+        requires=("torch", "PIL", "roma"),
+        install_hint="bash Setup_env.sh dust3r (README §1.3)",
+        uv_extras=("mast3r",),
+        venv=".venv",
+    ),
+    "pow3r": BackendSpec(
+        name="pow3r",
+        module="spectra.vision.backends.pow3r_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("torch", "PIL", "roma"),
+        install_hint="bash Setup_env.sh pow3r (README §1.3)",
+        uv_extras=("mast3r",),
+        venv=".venv",
+    ),
+    "colmap": BackendSpec(
+        name="colmap",
+        module="spectra.vision.backends.colmap_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("pycolmap", "PIL"),
+        install_hint="bash Setup_env.sh colmap (README §1.3)",
+        uv_extras=("colmap",),
+        venv=".venv-colmap",
+    ),
 }
 
 
@@ -149,14 +181,35 @@ def load_backend(name: str) -> Callable[..., Any]:
     return module.run
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
 def _mast3r_present() -> bool:
-    repo_root = Path(__file__).resolve().parents[3]
-    return (repo_root / "mast3r").is_dir() or importlib.util.find_spec("mast3r") is not None
+    return (_REPO_ROOT / "mast3r").is_dir() or importlib.util.find_spec("mast3r") is not None
+
+
+def _dust3r_present() -> bool:
+    return (_REPO_ROOT / "mast3r" / "dust3r" / "dust3r").is_dir()
+
+
+def _pow3r_present() -> bool:
+    return (_REPO_ROOT / "pow3r" / "pow3r").is_dir() and (_REPO_ROOT / "pow3r" / "dust3r" / "dust3r").is_dir()
+
+
+def _pycolmap_cuda() -> bool:
+    try:
+        import pycolmap
+    except Exception:
+        return False
+    return bool(getattr(pycolmap, "has_cuda", False))
 
 
 #: extra checks beyond ``requires`` (e.g. a repo cloned next to the package)
 _EXTRA_CHECKS: dict[str, Tuple[Tuple[str, Callable[[], bool]], ...]] = {
-    "mast3r": (("mast3r (clone it in the repo, README §1.3)", _mast3r_present),),
+    "mast3r": (("mast3r (clone it in the repo, README §1.2)", _mast3r_present),),
+    "dust3r": (("mast3r/dust3r (clone MASt3R with --recursive, README §1.2)", _dust3r_present),),
+    "pow3r": (("pow3r (git clone --recursive https://github.com/naver/pow3r, README §1.2)", _pow3r_present),),
+    "colmap": (("pycolmap with CUDA (pycolmap-cuda12, bash Setup_env.sh colmap)", _pycolmap_cuda),),
 }
 
 

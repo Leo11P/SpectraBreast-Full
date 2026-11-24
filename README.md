@@ -28,8 +28,42 @@ reconstruction against 3D-printed phantoms.
 
 ---
 
+## Quick start
+
+Every setting is in **`configs/default.yaml`**: edit it (sample name, stages,
+model, Mufasa on/off), then open a terminal **in the repository folder** and run
+
+```bash
+uv run spectra
+```
+
+It shows the sample, the model and where vision / registration run, then a
+numbered menu (acquisition, live camera view, preview of the poses, full
+pipeline, vision, registration, validation, calibration). Type the number,
+confirm, and it starts the matching command, which it also prints so you can
+type it directly next time:
+
+```bash
+uv run spectra acquire            # acquisition (the robot moves)
+uv run spectra acquire live       # live camera view only (focus), no robot
+uv run spectra acquire preview    # all the planned poses in Rerun, robot still
+uv run spectra full               # the `stages:` of the YAML on the sample
+uv run spectra vision             # 3D reconstruction only
+uv run spectra registration       # HSI registration only
+uv run spectra validate           # validation of the sample (`validate summary`: all samples)
+uv run spectra calibrate          # camera calibration (`calibrate calibration acquire`, ...)
+```
+
+`uv run spectra --help` lists the commands, `uv run spectra <command> --help`
+their options. All the options of §4 (`--config`, `--sample`, `--date`,
+`--set`, ...) still work; `--config` defaults to `configs/default.yaml`. A
+mistyped command or word prints what to type instead.
+
+---
+
 ## Table of contents
 
+- [Quick start](#quick-start)
 - [1. Local Setup](#1-local-setup)
 - [2. Mufasa Setup](#2-mufasa-setup)
 - [3. Dataset layout](#3-dataset-layout)
@@ -49,8 +83,10 @@ Dependency management is `uv`. Install it first if needed:
 <https://docs.astral.sh/uv/#installation>.
 
 The 3D reconstruction model is chosen with `vision.backend` (`mast3r`,
-`vggt_omega`, `pi3`, `da3`, `mapanything`). Each model runs in **its own virtual environment** with the
-`processing` extra plus the model's extra (`pyproject.toml`):
+`vggt_omega`, `pi3`, `da3`, `mapanything`, `dust3r`, `pow3r`, `colmap`). Each
+model runs in **its own virtual environment** with the `processing` extra plus
+the model's extra (`pyproject.toml`); `dust3r` and `pow3r` need the same
+packages as `mast3r` and share its environment:
 
 | `vision.backend` | Environment | uv extras | Model code |
 | --- | --- | --- | --- |
@@ -59,6 +95,9 @@ The 3D reconstruction model is chosen with `vision.backend` (`mast3r`,
 | `pi3` | `.venv-pi3` | `processing`, `pi3` | idem |
 | `da3` | `.venv-da3` | `processing`, `da3` | idem (Python 3.10-3.12) |
 | `mapanything` | `.venv-mapanything` | `processing`, `mapanything` | idem |
+| `dust3r` | `.venv` | `processing`, `mast3r` | `mast3r/dust3r` (MASt3R's submodule, §1.2) |
+| `pow3r` | `.venv` | `processing`, `mast3r` | clone in `pow3r/` (§1.2) |
+| `colmap` | `.venv-colmap` | `processing`, `colmap` | `pycolmap-cuda12` wheel (Linux x86_64, CUDA) |
 
 On Mufasa `bash Setup_env.sh <model>` builds it (§2.2) and every job runs in the
 environment of the model in its config. Locally, select it with
@@ -85,6 +124,9 @@ git clone --recursive https://github.com/naver/mast3r.git mast3r
 
 # ASMK — must live at mast3r/asmk (Setup_env.sh and the config expect it there)
 git clone https://github.com/jenicek/asmk.git mast3r/asmk
+
+# Pow3R (only for vision.backend: pow3r) — --recursive pulls its own dust3r
+git clone --recursive https://github.com/naver/pow3r.git pow3r
 ```
 
 Resulting layout:
@@ -92,14 +134,17 @@ Resulting layout:
 ```
 SpectraBreast-Full/
   mast3r/
-    dust3r/
+    dust3r/          <- also the code of vision.backend: dust3r
       croco/
     asmk/
+  pow3r/             <- vision.backend: pow3r
+    dust3r/
+    checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth
   spectra/
   configs/
 ```
 
-Both `mast3r/` and `asmk/` are in `.gitignore` and are never committed.
+`mast3r/`, `asmk/` and `pow3r/` are in `.gitignore` and are never committed.
 
 ### 1.3 Create the environment
 
@@ -120,7 +165,8 @@ UV_PROJECT_ENVIRONMENT=.venv-vggt_omega uv sync --extra processing --extra vggt-
 ```
 
 The other models the same way (`--extra pi3`, `--extra da3`, `--extra mapanything`,
-each in its `.venv-<model>`). Some of their pins would break this environment;
+`--extra colmap`, each in its `.venv-<model>`; `dust3r` and `pow3r` use this
+`.venv`). Some of their pins would break this environment;
 `pyproject.toml` (`[tool.uv] override-dependencies`) keeps numpy 2, never installs
 `opencv-python` / `opencv-python-headless` (they clash with
 `opencv-contrib-python`, `cv2.aruco`) nor `xformers` (optional in DA3), and keeps
@@ -206,6 +252,13 @@ variant). `checkpoint` may point at a local copy instead.
 | `pi3` | `x` -> `yyfz233/Pi3X` (default), `base` -> `yyfz233/Pi3` | see the repos (code BSD-3-Clause) |
 | `da3` | `nested-giant-large-1.1` (default), `giant-1.1`, `large-1.1` -> `depth-anything/DA3...-1.1` | CC BY-NC 4.0 |
 | `mapanything` | `nc` -> `facebook/map-anything` (default), `apache` -> `facebook/map-anything-apache` | CC BY-NC 4.0 / Apache 2.0 |
+| `dust3r` | `512_dpt` (default), `512_linear`, `224_linear` -> `naver/DUSt3R_ViTLarge_BaseDecoder_<variant>` | CC BY-NC-SA 4.0 |
+
+**Pow3R weights** — not on Hugging Face: `Setup_env.sh pow3r` downloads
+`Pow3R_ViTLarge_BaseDecoder_512_linear.pth` (CC BY-NC-SA 4.0) from
+<https://download.europe.naverlabs.com/ComputerVision/Pow3R/> into
+`pow3r/checkpoints/`, where `vision.pow3r.checkpoint: null` looks for it.
+**COLMAP** has no weights.
 
 **Retrieval checkpoint** — only needed when `vision.mast3r.scene_graph` contains
 `retrieval` (e.g. `retrieval-20-1`). With the default `scene_graph: auto` it is
@@ -215,26 +268,19 @@ raises at pair-construction time.
 
 ### 1.7 Robotic acquisition assets (robot PC only)
 
-Only needed on the PC that drives the robot (`acquire.py`). Vision and
-Registration never use them, so skip this on Mufasa.
+Only needed on the PC that drives the robot (`spectra acquire`, `spectra
+calibrate`, the acquisition stage of `spectra full`). Vision and Registration
+never use them, so skip this on Mufasa.
 
 The robot PC does **not** need the full environment of §1.3 (no torch, no
-MASt3R): `acquire.py` never imports the `spectra` package. A plain virtual
-environment with these packages is enough:
+MASt3R): the acquisition (`spectra/acquisition/acquire.py`, a library called by
+the CLI) imports no reconstruction model. `uv sync --extra acquisition` installs
+`pyrealsense2` (RealSense), `vmbpy` (Prosilica GC1020C, below), `trimesh` +
+`python-fcl` (collision checks), `rerun-sdk` (live viewer) and `paramiko` (the
+hand-off to Mufasa). The Fairino SDK is not on PyPI: it is the `Robot.py` copied
+below (pure Python, standard library only).
 
-```bash
-python -m venv .venv-acq
-.venv-acq\Scripts\activate            # Windows  (Linux: source .venv-acq/bin/activate)
-pip install "numpy>=1.24" "opencv-python>=4.8" "PyYAML>=6.0" "pyrealsense2>=2.54" \
-            "vmbpy>=1.2" "trimesh>=4.0" "python-fcl>=0.7" "rerun-sdk>=0.20" "paramiko>=3.0"
-```
-
-`pyrealsense2` drives the RealSense, `vmbpy` the Prosilica GC1020C (below),
-`trimesh` + `python-fcl` the collision checks, `rerun-sdk` the live viewer, `paramiko` the hand-off to Mufasa. The Fairino SDK is not on PyPI: it is the
-`Robot.py` copied below (pure Python, standard library only).
-
-For the `spectra` commands the robot PC uses the repo's `uv` environment, and
-what it installs follows `mufasa.enabled`:
+What the robot PC installs follows `mufasa.enabled`:
 
 | `mufasa.enabled` | Robot PC install | Runs here |
 | --- | --- | --- |
@@ -344,13 +390,17 @@ git clone https://github.com/jenicek/asmk.git mast3r/asmk
 ```bash
 bash Setup_env.sh                # = mast3r -> .venv        (run on the LOGIN node, NOT via sbatch)
 bash Setup_env.sh vggt_omega     #          -> .venv-vggt_omega
+bash Setup_env.sh dust3r         #          -> .venv (as mast3r) + DUSt3R weights
+bash Setup_env.sh pow3r          #          -> .venv (as mast3r) + Pow3R checkpoint
+bash Setup_env.sh colmap         #          -> .venv-colmap
 ```
 
 Once per model you use (and again after a change of `pyproject.toml`).
-`Setup_env.sh` assumes the repo is exactly at `~/SpectraBreast-Full`. It
+`Setup_env.sh` works on the repo it lives in (`~/SpectraBreast-Full` on Mufasa; on a local Linux GPU PC wherever it is cloned). It
 installs `uv` if absent (no `sudo` needed) and runs
-`uv sync --extra processing --extra <model>` in the model's environment. For
-`mast3r` it then checks that `mast3r/` and `mast3r/asmk/` exist, installs the
+`uv sync --extra processing --extra <model>` in the model's environment
+(environment and extra from `spectra/vision/backends/registry.py`). For
+`mast3r`, `dust3r` and `pow3r` (same environment) it then checks that `mast3r/` and `mast3r/asmk/` exist, installs the
 MASt3R and dust3r requirements, cythonizes and installs ASMK (replacing the
 manual pip commands from §1.3–§1.5); for `vggt_omega` it downloads the
 weights (§1.6; `VGGT_VARIANTS="512 416"` for both). It ends with a smoke test
@@ -477,7 +527,10 @@ in mm and degrees (convention `acquisition.robot.euler_order`).
 
 ## 4. CLI reference
 
-Installed as the `spectra` console script. All three forms are equivalent:
+Installed as the `spectra` console script; with no arguments it opens the menu
+of the [Quick start](#quick-start). `-c`, `--config` defaults to
+`configs/default.yaml` of the repository in every command. All three forms are
+equivalent:
 
 ```bash
 uv run spectra ...
@@ -504,11 +557,12 @@ Inside a SLURM job `mufasa.enabled` is ignored and everything runs on the node.
 
 ### `spectra vision`
 
-MASt3R-SfM + ArUco reconstruction, here or on Mufasa (`mufasa.enabled`).
+3D reconstruction with the model of `vision.backend` (§7.4) + ArUco, here or on
+Mufasa (`mufasa.enabled`).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-c`, `--config` PATH | required | YAML config (unified or legacy vision-only) |
+| `-c`, `--config` PATH | `configs/default.yaml` | YAML config (unified or legacy vision-only) |
 | `--sample` TEXT | from YAML | Override `sample_name` for this run |
 | `-s`, `--set` KEY=VAL | — | Dotted override, repeatable |
 | `--dry-run` | off | Resolve paths, print the config, run nothing |
@@ -521,7 +575,7 @@ this PC's if newer. `--mode batch` runs only here.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-c`, `--config` PATH | required | Unified YAML (needs a `registration:` section) |
+| `-c`, `--config` PATH | `configs/default.yaml` | Unified YAML (needs a `registration:` section) |
 | `--sample` TEXT | from YAML | Override `sample_name`; also the output filename prefix |
 | `--mode` TEXT | from YAML | `single` \| `roi` \| `batch` \| `sweep` |
 | `-s`, `--set` KEY=VAL | — | Dotted override, repeatable |
@@ -538,7 +592,7 @@ checks that the rest can run: SSH login + repo on Mufasa, or a CUDA GPU here.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-c`, `--config` PATH | required | Unified YAML with both stage sections |
+| `-c`, `--config` PATH | `configs/default.yaml` | Unified YAML with both stage sections |
 | `--sample` TEXT | from YAML | Override `sample_name` |
 | `-s`, `--set` KEY=VAL | — | Dotted override, repeatable (not for `acquisition.*`) |
 | `--cpu` | off | Force CPU raycasting in Registration |
@@ -546,6 +600,7 @@ checks that the rest can run: SSH login + repo on Mufasa, or a CUDA GPU here.
 | `--overwrite` | off | Acquisition: replace an existing acquisition for the same sample |
 | `--no-viz` | off | Acquisition: disable the Rerun viewer |
 | `--dry-run` | off | Print the plan (and the Mufasa run config), run nothing |
+| `--preview` | off | Acquisition preview only (= `spectra acquire preview`), nothing else starts |
 
 **Vision is skipped automatically** when both `RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/surface_mesh.ply`
 and `RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/aruco_markers_3d.json` already exist
@@ -580,23 +635,26 @@ Local 3D viewer (Gradio) for the runs under a results folder.
 ### `spectra calibrate`
 
 Hand-eye (camera → flange) and intrinsics of the robot camera, with validation.
-Robot PC only (§8). Without `--modality` it runs the whole procedure:
-calibration acquisition → intrinsics → hand-eye → validation acquisition →
-validation.
+Robot PC only (§8). `spectra calibrate [MODALITY] [STEP]`; without a modality
+it runs the whole procedure: calibration acquisition → intrinsics → hand-eye →
+validation acquisition → validation.
 
 ```bash
-uv run spectra calibrate                                   # everything
-uv run spectra calibrate --modality calibration acquire    # drag-mode views only
-uv run spectra calibrate --modality calibration calibrate  # hand-eye on the saved views
-uv run spectra calibrate --modality calibration            # = full: acquire + calibrate
-uv run spectra calibrate --modality intrinsics             # OpenCV intrinsics
-uv run spectra calibrate --modality validation validate    # metrics X / Y
-uv run spectra calibrate --modality validation             # = full: acquire + validate
+uv run spectra calibrate                         # everything
+uv run spectra calibrate calibration acquire     # drag-mode views only
+uv run spectra calibrate calibration calibrate   # hand-eye on the saved views
+uv run spectra calibrate calibration             # = full: acquire + calibrate
+uv run spectra calibrate intrinsics              # OpenCV intrinsics
+uv run spectra calibrate validation validate     # metrics X / Y
+uv run spectra calibrate validation              # = full: acquire + validate
 ```
+
+The older form with `--modality` still works
+(`uv run spectra calibrate --modality calibration acquire`).
 
 | Flag / argument | Default | Meaning |
 | --- | --- | --- |
-| `-m`, `--modality` | — (everything) | `calibration` \| `validation` \| `intrinsics` |
+| `MODALITY` (or `-m`, `--modality`) | — (everything) | `calibration` \| `validation` \| `intrinsics` |
 | `STEP` | `full` | `calibration`: `acquire` \| `calibrate` \| `full`; `validation`: `acquire` \| `validate` \| `full`; none for `intrinsics` |
 | `-c`, `--config` PATH | `configs/default.yaml` | Unified YAML (needs a `calibration:` section) |
 
@@ -609,15 +667,22 @@ install.
 Fairino FR5 + RealSense or Prosilica GC1020C (`acquisition.camera.type`)
 acquisition with visual servoing, through the `spectra` console script.
 Acquisition only: it never submits anything, `spectra full` chains vision +
-registration after it. Same behaviour as `acquire.py` below; it needs
-`uv sync --extra acquisition` (camera SDKs, collision checks), not the
-`processing` extra (§1.7).
+registration after it. It needs `uv sync --extra acquisition` (camera SDKs,
+collision checks), not the `processing` extra (§1.7).
+`spectra acquire [MODE]`:
 
 ```bash
-uv run spectra acquire --mode verify
-uv run spectra acquire --mode dry-run
-uv run spectra acquire --sample SB021
+uv run spectra acquire                  # run: the acquisition (the robot moves)
+uv run spectra acquire verify           # check the transformation chain, robot still
+uv run spectra acquire preview          # bootstrap + planned poses in Rerun, robot still
+uv run spectra acquire live             # camera view only (focus), no robot
+uv run spectra acquire reset            # reset the robot errors
+uv run spectra acquire --sample SB021   # another sample than sample_name
 ```
+
+Recommended order: `verify` after changing intrinsics, hand-eye, Euler
+convention or marker size; `preview` to check the planned poses; then the
+acquisition.
 
 With the GC1020C a live camera window is open during the acquisition
 (`acquisition.camera.gc1020c.live_view`, on by default): current pose, phase
@@ -631,13 +696,13 @@ name as in `spectra validate`, e.g. `T1_P1_R1` -> `T1`), Rerun also shows its ST
 of the corners of `validation.fixture_table` (CAD) onto them, RMS printed as
 `[phantom] ... corner RMS`. Display only: it does not change the poses.
 
-To set the focus without the robot: `uv run spectra acquire --mode live` opens a live window of the
+To set the focus without the robot: `uv run spectra acquire live` opens a live window of the
 camera only (no robot, no hand-eye or intrinsics needed, nothing saved) with a
 `focus` value (sharpness of the green box): turn the lens focus ring until it is at
 its maximum. `q` / Esc quits, `r` resets the max.
 
-To check the plan before a full run: `uv run spectra full -c configs/default.yaml --preview`
-(also `spectra acquire --mode preview`, same as `dry-run`). The robot is read but
+To check the plan before a full run: `uv run spectra acquire preview`
+(also `uv run spectra full --preview`). The robot is read but
 does not move, all the planned poses are shown in Rerun, nothing is saved and
 vision / registration do not start.
 
@@ -645,43 +710,21 @@ With the GC1020C, if the camera disconnects during a run the acquisition waits
 for it (`acquisition.camera.gc1020c.reconnect_timeout_s`, 600 s by default) and
 resumes at the same pose once it streams again. The RealSense is not covered.
 
-| Flag | Default | Meaning |
+| Flag / argument | Default | Meaning |
 | --- | --- | --- |
+| `MODE` (or `-m`, `--mode`) | `run` | `run` \| `verify` \| `preview` (old name `dry-run`) \| `live` \| `reset` |
 | `-c`, `--config` PATH | `configs/default.yaml` | Unified YAML (needs an `acquisition:` section) |
-| `-m`, `--mode` TEXT | `run` | `run` \| `verify` \| `dry-run` (= `preview`) \| `live` \| `reset` (see `--verify` / `--dry-run` / `--reset` below) |
 | `--sample` TEXT | from YAML | Override `sample_name`; output goes to `DATA/input_vision/<sample>/` |
 | `--ip` TEXT | `acquisition.robot.ip` | Robot controller IP |
 | `--no-viz` | off | Disable the Rerun viewer |
 | `--overwrite` | off | Replace an existing acquisition for the same sample |
-
-### `acquire.py` (robotic acquisition)
-
-The same acquisition as a standalone script. Runs on the robot PC without
-importing the `spectra` package (no torch / MASt3R needed there, see §1.7).
-Invoke it from the repo root:
-
-```bash
-python spectra/acquisition/acquire.py --config configs/default.yaml --verify
-python spectra/acquisition/acquire.py --config configs/default.yaml --dry-run
-python spectra/acquisition/acquire.py --config configs/default.yaml --sample SB021
-```
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--config` PATH | `configs/default.yaml` | Unified YAML (needs an `acquisition:` section) |
-| `--sample` TEXT | from YAML | Override `sample_name`; output goes to `DATA/input_vision/<sample>/` |
-| `--ip` TEXT | `acquisition.robot.ip` | Robot controller IP |
-| `--verify` | off | Check the transformation chain, robot does not move |
-| `--dry-run` | off | Bootstrap + pose generation, robot does not move |
-| `--live` | off | Live view of the camera only (focus check), no robot, saves nothing |
-| `--no-viz` | off | Disable the Rerun viewer |
-| `--overwrite` | off | Replace an existing acquisition for the same sample |
-| `--reset` | off | Reset robot errors and exit |
 
 ArUco dictionary and marker edge length are read from `vision.aruco`. The
 Fairino SDK (`spectra/acquisition/fairino/`) and the FR5 URDF + meshes
 (`spectra/acquisition/fairino_description/`) are not versioned: copy them there
-locally before running.
+locally before running (§1.7). `spectra/acquisition/acquire.py` is a library
+(entry point `run()`), not a script: run it through `spectra acquire` /
+`spectra full`.
 
 ### `remote.py` (Mufasa hand-off)
 
@@ -767,14 +810,14 @@ Either prefix everything with `uv run`:
 
 ```bash
 cd ~/SpectraBreast-Full
-uv run spectra full --config configs/default.yaml
+uv run spectra full
 ```
 
 or activate the venv once:
 
 ```bash
 source .venv/bin/activate
-spectra full --config configs/default.yaml
+spectra full
 ```
 
 ---
@@ -984,6 +1027,21 @@ peak GPU memory (`backend_peak_vram_gb`, also in the validation summary).
 | Points kept | conf threshold | conf percentile 20 + edges | sigmoid(conf) > 0.1 + edges | conf percentile 40 + edges | model mask (+ edges) |
 | Fusion voxel | `voxel_size` (cloud units) | `voxel_size_rel` x median depth | idem | idem | idem |
 
+| | `dust3r` | `pow3r` | `colmap` |
+| --- | --- | --- | --- |
+| Method | pairwise + global alignment | pairwise (with priors) + global alignment | SfM + MVS (SIFT, incremental mapping, PatchMatch) |
+| Variants (folder name) | `512_dpt`, `512_linear`, `224_linear` | one checkpoint | — |
+| Calibrated K / robot poses in input | `conditioning`: `k`, `kpose` (fixed in the alignment) | `conditioning`: `k` (rays), `kpose` (+ relative pose), also fixed in the alignment | `conditioning`: `k` (fixed), `kpose` (triangulation on the robot poses) |
+| Input resize | 512 long side, x16 | 512 long side, x16 | full resolution (`max_image_size`) |
+| Points kept | conf > `min_conf_thr` + `clean_depth` (authors' demo) | idem | geometric-consistency filter of PatchMatch |
+| Fusion voxel | `voxel_size_rel` x median depth | idem | idem |
+
+`dust3r` / `pow3r`: every ordered pair of `scene_graph` (`auto` = complete up to
+25 views, else `swin-5`), then DUSt3R's global alignment (`PointCloudOptimizer`,
+authors' demo settings: 300 iterations, lr 0.01, linear schedule); its memory
+grows with the number of pairs. `colmap` needs every image registered (the
+pipeline needs a camera per view): an image left out stops the run.
+
 Metric scale: always from the ArUco markers except `mast3r` `dense`; the
 models' own scale (approximately metric for Pi3X, DA3 nested, MapAnything; the
 robot's with `kpose`) shows in `aruco_markers_3d.json` → `scale_input_to_meters`
@@ -1029,7 +1087,7 @@ refuses to start otherwise. The chessboard must **not move** from the first
 calibration view to the last validation view.
 
 1. **Calibration views** (~30, `calibration.acquisition.n_calib_target`):
-   `--modality calibration acquire`. Move the robot by hand, frame the
+   `uv run spectra calibrate calibration acquire`. Move the robot by hand, frame the
    chessboard, keep still, **ENTER** saves, **q/ESC** quits. Views without the
    chessboard are not saved; re-running continues the numbering. Vary the
    orientation a lot (tilt in all directions + roll around the optical axis).
@@ -1040,16 +1098,16 @@ calibration view to the last validation view.
 2. **Intrinsics** — `calibration.intrinsics.source`, used by both hand-eye and
    validation:
    - `realsense`: factory values, nothing to do (RealSense only);
-   - `opencv`: `--modality intrinsics` (target: mean reprojection < ~0.3 px);
+   - `opencv`: `uv run spectra calibrate intrinsics` (target: mean reprojection < ~0.3 px);
    - `file`: a JSON `{"K": [[fx,0,cx],[0,fy,cy],[0,0,1]], "D": [[k1,k2,p1,p2,k3]]}`
      in `calibration.intrinsics.file`. From MATLAB: `K = cameraParams.Intrinsics.K`
      (not the transposed `IntrinsicMatrix`), subtract 1 from cx and cy (MATLAB
      is 1-based), `D = [Radial(1) Radial(2) Tangential(1) Tangential(2) Radial(3)]`
      (k3 = 0 with only 2 radial coefficients).
-3. **Hand-eye:** `--modality calibration calibrate` → `output/calibration/cam2gripper.txt`.
+3. **Hand-eye:** `uv run spectra calibrate calibration calibrate` → `output/calibration/cam2gripper.txt`.
    Views with PnP reprojection error above `calibration.hand_eye.max_reproj_err_px`
    are excluded; the per-view residuals flag rotational outliers.
-4. **Validation:** `--modality validation` (acquire ~20 NEW views, then
+4. **Validation:** `uv run spectra calibrate validation` (acquire ~20 NEW views, then
    validate). Only images and poses are written in `input/validation`; the
    intrinsics are the same as the calibration's, with a warning if they differ
    from `output/calibration/intrinsics_used.json`.

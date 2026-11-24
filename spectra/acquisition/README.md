@@ -139,21 +139,23 @@ The most relevant parameters are:
 # Commands
 
 Run from the **repo root** (paths are resolved from the cwd, exactly like `spectra vision`).
-The script is standalone: it does not import the `spectra` package (no torch/MASt3R needed on the robot PC).
+`acquire.py` is a library (entry point `run()`), called by the `spectra` CLI; it imports no
+torch / reconstruction model, so `uv sync --extra acquisition` is enough on the robot PC.
 
 ```bash
-python spectra/acquisition/acquire.py --verify
-python spectra/acquisition/acquire.py --dry-run
-python spectra/acquisition/acquire.py                      # sample_name from the config
-python spectra/acquisition/acquire.py --sample SB030       # override sample_name
-python spectra/acquisition/acquire.py --sample SB030 --overwrite
-python spectra/acquisition/acquire.py --reset
+uv run spectra acquire verify
+uv run spectra acquire preview                       # = the old --dry-run
+uv run spectra acquire                               # sample_name from the config
+uv run spectra acquire --sample SB030                # override sample_name
+uv run spectra acquire --sample SB030 --overwrite
+uv run spectra acquire live                          # camera only (focus), no robot
+uv run spectra acquire reset
 ```
 
 Recommended workflow:
 
-1. Run `--verify` after changing camera intrinsics, hand-eye calibration, Euler convention or marker size.
-2. Run `--dry-run` to validate viewpoint generation.
+1. Run `verify` after changing camera intrinsics, hand-eye calibration, Euler convention or marker size.
+2. Run `preview` to validate viewpoint generation.
 3. Execute the complete acquisition.
 
 ---
@@ -194,7 +196,7 @@ depth/  manifest.json  SHA256SUMS  _discarded/     (not read by Vision)
 ---
 
 # Verification Mode
-`--verify` performs a complete consistency check without moving the robot.
+`verify` performs a complete consistency check without moving the robot.
 It verifies:
 
 - consistency between `GetForwardKin` and `GetActualTCPPose`;

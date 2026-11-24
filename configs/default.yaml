@@ -134,7 +134,7 @@ mufasa:
 # ACQUISITION (Fairino FR5 + RealSense, visual servoing)
 # =============================================================================
 # Used only by the acquisition (`spectra acquire`, the "acquisition" stage of
-# `spectra full`, `python spectra/acquisition/acquire.py`), always on the robot
+# `spectra full`), always on the robot
 # PC. Vision and registration ignore this section.
 #
 # Output: written straight into the folder Vision reads from, i.e.
@@ -392,7 +392,7 @@ calibration:
 
 
 # =============================================================================
-# VISION (MASt3R-SfM + ArUco)
+# VISION 
 # =============================================================================
 vision:
   input:
@@ -471,8 +471,8 @@ vision:
   # Reconstruction model. Each model has its own section below with ALL its
   # parameters (input size, zoom, thresholds, fusion): switching model = changing
   # this key only; the other sections are ignored. Available: mast3r,
-  # vggt_omega, pi3, da3, mapanything (README §7.4). Each model runs in its own
-  # environment: bash Setup_env.sh <model>
+  # vggt_omega, pi3, da3, mapanything, dust3r, pow3r, colmap (README §7.4).
+  # Each model runs in its own environment: bash Setup_env.sh <model>
   # on Mufasa (README §1.3). Results: RESULTS/<date>/<sample>/<model>-<variant>/.
   backend: mast3r
 
@@ -481,7 +481,6 @@ vision:
     model_name: naver/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric
     pipeline_variant: sfm #dense
     scene_graph: auto
-    # Only needed when scene_graph contains "retrieval".
     retrieval_model: null
     sfm_subsample: 4
     sfm_lr1: 0.07
@@ -494,13 +493,6 @@ vision:
     sfm_min_conf_thr: 1.5
     sfm_clean_depth: true
     image_size: 512
-    # MASt3R input zoom: MASt3R gets the central 1/zoom of every image (the same
-    # window for all, resized to image_size) -> zoom x more pixels on the sample,
-    # same network size and time. 1 = whole image (off); a number >= 1; auto =
-    # the largest zoom (<= zoom_max) that keeps every detected ArUco corner,
-    # with zoom_margin, in the window. ArUco detection and colours use the whole
-    # images, outputs stay in the original pixels; the crops MASt3R saw are in
-    # <run>/inputs_mast3r_zoom/.
     zoom:          auto
     zoom_max:      2.5     # 2.5 = 1 network pixel per image pixel (1280-px images, image_size 512)
     zoom_margin:   0.9     # window half-size >= (1 + margin) x the farthest marker corner from the centre
@@ -524,11 +516,6 @@ vision:
     confidence_percentile: 99.0
 
   vggt_omega:
-    # VGGT-Omega (feed-forward, all views in one pass; no robot poses / K in
-    # input: the scale comes from the ArUco markers). Weights: gated HF repo
-    # facebook/VGGT-Omega, README §1.6.
-    # 512 = vggt_omega_1b_512.pt (authors: in-the-wild use)
-    # 416 = vggt_omega_1b_416_reproduce.pt (authors: reference for benchmarks)
     variant: "512"
     checkpoint: null            # null = the variant's, from HF (HF_HOME cache); or a local .pt
     image_resolution: null      # null = the variant's (512 / 416)
@@ -545,13 +532,7 @@ vision:
     confidence_percentile: 99.0 # Rerun colour map
     autocast: true
 
-  # The feed-forward models below share: zoom / zoom_max / zoom_margin (as
-  # mast3r), center_principal_point, voxel_size_rel, max_points,
-  # confidence_percentile (see vggt_omega). conditioning: none = images only,
-  # k = + calibrated intrinsics, kpose = + robot poses. variant and
-  # conditioning go in the results folder name (e.g. pi3-x-kpose).
   pi3:
-    # Pi3X (x, authors' recommendation) or Pi3 (base); weights yyfz233/Pi3X, yyfz233/Pi3
     variant: x
     conditioning: none          # none | k | kpose (Pi3X only)
     checkpoint: null            # null = HF repo of the variant; or a local folder / .safetensors
@@ -568,7 +549,6 @@ vision:
     confidence_percentile: 99.0
 
   da3:
-    # Depth Anything 3, weights depth-anything/DA3<VARIANT> (CC BY-NC 4.0)
     variant: nested-giant-large-1.1   # nested-giant-large-1.1 | giant-1.1 | large-1.1
     conditioning: none          # none | kpose (K + poses together; output in the robot frame)
     checkpoint: null
@@ -587,8 +567,6 @@ vision:
     confidence_percentile: 99.0
 
   mapanything:
-    # MapAnything, weights facebook/map-anything (nc, CC BY-NC 4.0) or
-    # facebook/map-anything-apache (apache, Apache 2.0)
     variant: nc
     conditioning: none          # none | k | kpose
     checkpoint: null
@@ -604,6 +582,65 @@ vision:
     voxel_size_rel: 0.006
     max_points: 2000000
     confidence_percentile: 99.0
+
+
+  dust3r:
+    # DUSt3R, code in mast3r/dust3r, weights naver/DUSt3R_ViTLarge_BaseDecoder_<variant>
+    variant: 512_dpt            # 512_dpt (authors' best) | 512_linear | 224_linear
+    conditioning: none          # none | k | kpose (fixed in the alignment; the network takes RGB only)
+    checkpoint: null            # null = HF repo of the variant; or a local .pth
+    scene_graph: auto           # auto | complete | swin-<k> | logwin-<k> | oneref-<i>
+    auto_complete_max_views: 25
+    batch_size: 4
+    ga_niter: 300
+    ga_lr: 0.01
+    ga_schedule: linear
+    min_conf_thr: 3.0
+    clean_depth: true
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    voxel_size_rel: 0.006
+    max_points: 2000000
+    confidence_percentile: 99.0
+
+  pow3r:
+    # Pow3R, code in pow3r/ (git clone --recursive), weights
+    # pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth (bash Setup_env.sh pow3r)
+    conditioning: none          # none | k (rays in input) | kpose (+ relative pose of each pair)
+    checkpoint: null            # null = pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth
+    fix_rays: full              # authors' demo: full | rays | off
+    scene_graph: auto
+    auto_complete_max_views: 25
+    batch_size: 4
+    ga_niter: 300
+    ga_lr: 0.01
+    ga_schedule: linear
+    min_conf_thr: 3.0
+    clean_depth: true
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    voxel_size_rel: 0.006
+    max_points: 2000000
+    confidence_percentile: 99.0
+
+  colmap:
+    # Classic COLMAP (pycolmap-cuda12): SIFT, exhaustive matching, incremental
+    # mapping, PatchMatch stereo (CUDA). Environment .venv-colmap.
+    conditioning: none          # none (camera estimated) | k (calibrated, fixed) | kpose (+ robot poses: triangulation only)
+    max_image_size: -1          # long side for SIFT and PatchMatch; -1 = full resolution
+    max_num_features: 8192      # SIFT features per image (COLMAP default)
+    guided_matching: false
+    patch_match_window_radius: 5
+    patch_match_num_iterations: 5
+    min_consistent_views: 2     # depth kept if consistent with >= this many other views
+    voxel_size_rel: 0.006
+    max_points: 2000000
+    confidence_percentile: 99.0
+    num_threads: -1
 
   rerun:
     # true -> record the run to RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/rerun/spectra.rrd

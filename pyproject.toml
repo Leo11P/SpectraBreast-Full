@@ -88,6 +88,15 @@ da3 = [
 mapanything = [
     "mapanything @ git+https://github.com/facebookresearch/map-anything@3d10cf7a3016fc0f9bb13a071ee66c47b10be0d9",
 ]
+# vision.backend: colmap (COLMAP SfM + MVS, BSD-3-Clause) through pycolmap.
+# The CUDA wheel (Linux x86_64): GPU SIFT and PatchMatch stereo, which needs
+# CUDA. It brings the CUDA 12 runtime (cuda-toolkit, *-cu12 packages), separate
+# from torch's CUDA 13 ones.
+colmap = [
+    "pycolmap-cuda12==4.2.1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+# vision.backend: dust3r and pow3r use the `mast3r` extra (same packages; code
+# cloned in the repo: mast3r/dust3r, pow3r/, README §1.2).
 gpu-raycast = ["cupy-cuda12x>=12.0"]
 
 [project.scripts]

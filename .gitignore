@@ -24,6 +24,8 @@ logs/
 vggt/
 mast3r/
 asmk/
+pow3r/
+.venv-*/
 
 # data (input / output)
 DATA/

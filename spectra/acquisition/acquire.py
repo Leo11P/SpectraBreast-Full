@@ -1,6 +1,8 @@
-#!/usr/bin/env python3
 # =============================================================================
 #  acquire.py  —  layered acquisition with look-at viewpoints
+# -----------------------------------------------------------------------------
+#  LIBRARY, not a script: run it with `uv run spectra acquire [run|verify|
+#  preview|live|reset]` or `uv run spectra full`; both call run() below.
 # -----------------------------------------------------------------------------
 #  GUIDING PRINCIPLE: the Fairino CONTROLLER kinematics is the ONLY source of
 #  truth. No URDF, no home-made FK, no rebuilding matrices from Euler angles
@@ -22,7 +24,6 @@ import sys
 import math
 import json
 import time
-import argparse
 
 import numpy as np
 import cv2 as cv
@@ -38,8 +39,9 @@ REPO_ROOT = os.path.dirname(os.path.dirname(ROOT))             # SpectraBreast-F
 # SINGLE pipeline config (`acquisition:` section + `vision.aruco`).
 DEFAULT_CONFIG = os.path.join(REPO_ROOT, "configs", "default.yaml")
 # Sibling modules (cameras, live_view, collision_guard, pipeline_viz, rerun_viz, collision_fr5,
-# fairino/) are imported "flat": the script runs on the robot PC WITHOUT importing
-# the `spectra` package (which would pull in torch/open3d/MASt3R).
+# fairino/) are imported "flat" (the CLI loads this file by path): nothing here
+# imports torch / open3d / the reconstruction models, so it runs on the robot PC
+# with only `uv sync --extra acquisition`.
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from cameras import calibration_dir_name, open_camera, resolve_camera_cfg  # noqa: E402
@@ -1946,40 +1948,44 @@ def run_live(cfg):
         cv.destroyAllWindows()
 
 
-def main():
-    """Returns the number of saved image/pose pairs (None for --verify / --reset)."""
+#: Modes of run(): what `spectra acquire <mode>` does.
+MODES = {
+    "run": "full acquisition (the robot moves, photos + poses saved)",
+    "verify": "check the transformation chain, the robot does not move",
+    "preview": "bootstrap + ALL the planned poses in Rerun, the robot does not move, nothing saved",
+    "live": "live view of the camera only (focus check): no robot, nothing saved",
+    "reset": "reset the robot errors and exit",
+}
+
+
+def run(config=DEFAULT_CONFIG, mode="run", *, sample=None, ip=None, no_viz=False,
+        overwrite=False):
+    """Acquisition entry point (called by `spectra acquire` and `spectra full`).
+
+    config: unified pipeline YAML (`acquisition:` section + `vision.aruco`).
+    mode: one of MODES. sample: overrides sample_name (output in
+    DATA/input_vision/<sample>/). ip: robot controller IP (default
+    acquisition.robot.ip). no_viz: no Rerun viewer. overwrite: replace an
+    existing acquisition of the same sample.
+    Returns the number of saved image/pose pairs for `run` / `preview`
+    (None for verify / live / reset)."""
     global _EULER
-    ap = argparse.ArgumentParser(description="Layered acquisition (native Fairino FK)")
-    ap.add_argument("--config", default=DEFAULT_CONFIG,
-                    help="unified pipeline config (default: configs/default.yaml)")
-    ap.add_argument("--sample", default=None,
-                    help="override sample_name: output in DATA/input_vision/<sample>/")
-    ap.add_argument("--overwrite", action="store_true",
-                    help="replace an existing acquisition for the same sample")
-    ap.add_argument("--ip", default=None)
-    ap.add_argument("--verify", action="store_true",
-                    help="check the transformation chain WITHOUT moving the robot")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="bootstrap + pose generation, but does NOT move the robot")
-    ap.add_argument("--reset", action="store_true", help="ResetAllError and exit")
-    ap.add_argument("--live", action="store_true",
-                    help="live view of the camera only (focus check): no robot, saves nothing")
-    ap.add_argument("--no-viz", action="store_true",
-                    help="disable the Rerun visualisation (poses/cube/live robot)")
-    args = ap.parse_args()
+    if mode not in MODES:
+        raise SystemExit(f"[acquire] mode must be one of {list(MODES)}, got {mode!r}")
+    verify, dry_run, reset = mode == "verify", mode == "preview", mode == "reset"
     t_main0 = time.time()
 
-    cfg = load_config(args.config, sample=args.sample)
+    cfg = load_config(str(config), sample=sample)
     cfg["_t_main0"] = t_main0
-    if args.live:
+    if mode == "live":
         return run_live(cfg)
-    if not (args.verify or args.dry_run or args.reset):
-        prepare_out_dir(cfg["_out_dir"], overwrite=args.overwrite)   # fail-fast, before touching the robot
-    ip = args.ip or cfg["robot"].get("ip", "192.168.58.2")
+    if mode == "run":
+        prepare_out_dir(cfg["_out_dir"], overwrite=overwrite)   # fail-fast, before touching the robot
+    ip = ip or cfg["robot"].get("ip", "192.168.58.2")
     cfg.setdefault("robot", {})["ip"] = ip   # consistent for the second viz connection
 
     if cfg["camera"]["type"] != "realsense" and not cfg.get("camera_box") \
-            and not (args.verify or args.reset):
+            and not (verify or reset):
         raise SystemExit(f"[config] acquisition.camera.{cfg['camera']['type']}.camera_box is "
                          "missing: measure the camera + lens + bracket envelope (collision "
                          "checks and viewer) before moving the robot.")
@@ -1987,7 +1993,7 @@ def main():
     robot = RobotIO(ip)
 
     try:
-        if args.reset:
+        if reset:
             robot.reset_errors(); print("[robot] errors reset."); return
 
         # Euler convention: override from yaml if set, otherwise autodetect
@@ -2001,22 +2007,18 @@ def main():
         cam = open_camera(cfg["camera"])
         try:
             K, D = resolve_intrinsics(cfg, cam)
-            if args.verify:
+            if verify:
                 run_verify(cfg, robot, T_c2g, K, D, cam)
                 return
-            cfg["_dry_run"] = args.dry_run
+            cfg["_dry_run"] = dry_run
             out_dir = cfg["_out_dir"]
             _, n_saved = run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir,
-                                     use_viz=not args.no_viz)
+                                     use_viz=not no_viz)
         finally:
             cam.stop()
     finally:
         robot.close()
 
     # Acquisition only: vision / registration (here or on Mufasa, see the
-    # `mufasa:` section) are run by `spectra full`, which calls this main().
+    # `mufasa:` section) are run by `spectra full`, which calls this run().
     return n_saved
-
-
-if __name__ == "__main__":
-    main()

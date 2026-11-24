@@ -465,8 +465,8 @@ class Mast3rConfig(BaseModel):
 
 
 class FeedForwardConfig(BaseModel):
-    """Fields shared by the sections of the feed-forward multi-view models
-    (vggt_omega, pi3, da3, mapanything): same input zoom as MASt3R, principal
+    """Fields shared by the sections of the feed-forward models (vggt_omega,
+    pi3, da3, mapanything, and the pairwise dust3r, pow3r): same input zoom as MASt3R, principal
     point centring, fusion relative to the model's (arbitrary) scale."""
 
     model_config = ConfigDict(extra="forbid")
@@ -718,6 +718,103 @@ class RerunConfig(BaseModel):
     )
 
 
+class PairwiseConfig(FeedForwardConfig):
+    """Fields shared by the pairwise models + DUSt3R global alignment (dust3r,
+    pow3r): pairs of the scene graph, one network pass per ordered pair, then
+    the authors' global alignment (PointCloudOptimizer) of all the pair maps."""
+
+    conditioning: Literal["none", "k", "kpose"] = Field(
+        default="none",
+        description=(
+            "'k' = calibrated intrinsics, 'kpose' = + robot camera poses. Part of "
+            "the results folder name (e.g. dust3r-512_dpt-kpose)."
+        ),
+    )
+    scene_graph: str = Field(
+        default="auto",
+        description=(
+            "Image pairs (dust3r make_pairs): 'complete', 'swin-<k>', 'logwin-<k>', "
+            "'oneref-<i>'. 'auto' = complete up to auto_complete_max_views, else swin-5. "
+            "The global alignment memory grows with the number of pairs."
+        ),
+    )
+    auto_complete_max_views: int = Field(default=25, ge=2)
+    batch_size: int = Field(default=4, ge=1, description="Pairs per network pass.")
+    ga_niter: int = Field(default=300, ge=0, description="Global alignment iterations (authors' demo: 300).")
+    ga_lr: float = Field(default=0.01, gt=0.0, description="Global alignment learning rate (authors' demo: 0.01).")
+    ga_schedule: Literal["linear", "cosine"] = Field(default="linear", description="Authors' demo: linear.")
+    min_conf_thr: float = Field(
+        default=3.0, ge=0.0, description="Points below this confidence are dropped (authors' demo: 3).")
+    clean_depth: bool = Field(
+        default=True, description="Authors' clean_pointcloud: drop points occluded in other views.")
+
+
+class Dust3rConfig(PairwiseConfig):
+    """``vision.dust3r``: DUSt3R (read only by ``backends/dust3r_backend.py``).
+    Code: the dust3r clone inside mast3r/ (same environment as MASt3R)."""
+
+    variant: Literal["512_dpt", "512_linear", "224_linear"] = Field(
+        default="512_dpt",
+        description=(
+            "Checkpoint naver/DUSt3R_ViTLarge_BaseDecoder_<variant> (CC BY-NC-SA 4.0): "
+            "'512_dpt' (DPT head at 512, the authors' best), '512_linear', '224_linear'."
+        ),
+    )
+    checkpoint: Optional[str] = Field(
+        default=None, description="null = the variant's Hugging Face repo; or a local .pth / folder.")
+
+
+class Pow3rConfig(PairwiseConfig):
+    """``vision.pow3r``: Pow3R (read only by ``backends/pow3r_backend.py``). A
+    DUSt3R-like pairwise network that also takes the intrinsics and the
+    relative pose of each pair. Code: clone github.com/naver/pow3r in pow3r/."""
+
+    checkpoint: Optional[str] = Field(
+        default=None,
+        description="null = pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth (the released one).",
+    )
+    fix_rays: Literal["full", "rays", "off"] = Field(
+        default="full",
+        description=(
+            "Authors' demo 'full': with the intrinsics in input, the points lie on the "
+            "calibrated rays and the second view is re-expressed through its own map "
+            "(and the relative pose with 'kpose'). 'rays': only the rays. 'off': raw output."
+        ),
+    )
+
+
+class ColmapConfig(BaseModel):
+    """``vision.colmap``: classic COLMAP SfM + MVS through pycolmap (read only
+    by ``backends/colmap_backend.py``). SIFT, exhaustive matching, incremental
+    mapping (or triangulation on the robot poses), PatchMatch stereo (CUDA)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conditioning: Literal["none", "k", "kpose"] = Field(
+        default="none",
+        description=(
+            "'none' = shared pinhole camera estimated by COLMAP; 'k' = calibrated "
+            "intrinsics, fixed; 'kpose' = + robot poses, points triangulated on them "
+            "(no mapping). Part of the results folder name (colmap-k, ...)."
+        ),
+    )
+    max_image_size: int = Field(
+        default=-1, description="Long side for features and PatchMatch (-1 = full resolution).")
+    max_num_features: int = Field(default=8192, ge=100, description="SIFT features per image (COLMAP default).")
+    guided_matching: bool = Field(default=False, description="COLMAP guided matching (slower, more matches).")
+    patch_match_window_radius: int = Field(default=5, ge=1, description="COLMAP default 5.")
+    patch_match_num_iterations: int = Field(default=5, ge=1, description="COLMAP default 5.")
+    min_consistent_views: int = Field(
+        default=2, ge=0,
+        description="PatchMatch filter_min_num_consistent: a depth pixel is kept when "
+                    "consistent with at least this many other views (COLMAP default: 2).")
+    voxel_size_rel: float = Field(
+        default=0.006, ge=0.0, description="Fusion voxel as a fraction of the median depth (as the feed-forward models).")
+    max_points: int = Field(default=2_000_000, ge=1)
+    confidence_percentile: float = Field(default=99.0, ge=0.0, le=100.0)
+    num_threads: int = Field(default=-1, description="CPU threads (-1 = all).")
+
+
 class ReconstructionConfig(BaseModel):
     """Top-level configuration for `run_reconstruction`."""
 
@@ -739,6 +836,9 @@ class ReconstructionConfig(BaseModel):
     pi3: Pi3Config = Field(default_factory=Pi3Config)
     da3: Da3Config = Field(default_factory=Da3Config)
     mapanything: MapAnythingConfig = Field(default_factory=MapAnythingConfig)
+    dust3r: Dust3rConfig = Field(default_factory=Dust3rConfig)
+    pow3r: Pow3rConfig = Field(default_factory=Pow3rConfig)
+    colmap: ColmapConfig = Field(default_factory=ColmapConfig)
     rerun: RerunConfig = Field(default_factory=RerunConfig)
 
     @field_validator("backend")
@@ -850,6 +950,10 @@ __all__ = [
     "Da3Config",
     "MapAnythingConfig",
     "FeedForwardConfig",
+    "PairwiseConfig",
+    "Dust3rConfig",
+    "Pow3rConfig",
+    "ColmapConfig",
     "OutputConfig",
     "ReconstructionConfig",
     "RerunConfig",

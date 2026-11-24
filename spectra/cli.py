@@ -1,16 +1,20 @@
 """Typer CLI for the unified Spectra pipeline.
 
-Top-level commands::
+Every setting is in configs/default.yaml (the default of `--config`), so the
+everyday commands need no option::
 
-    spectra vision        # 3D reconstruction (vision.backend) + ArUco (legacy `recon`)
-    spectra registration  # HSI→mesh registration (single/roi/batch/sweep)
-    spectra full          # acquisition → vision → registration on one sample
-                          # (the stages listed in `stages:`)
-    spectra detect        # standalone 2D ArUco detection (unchanged)
-    spectra viewer        # local 3D viewer (unchanged)
-    spectra acquire       # robotic acquisition only (Fairino FR5 + RealSense / GC1020C)
-    spectra calibrate     # hand-eye + intrinsics of the robot camera (+ validation)
-    spectra validate      # validation against ground-truth phantoms (README §9)
+    uv run spectra                 # numbered menu (no arguments)
+    uv run spectra acquire         # robotic acquisition [run|verify|preview|live|reset]
+    uv run spectra full            # the `stages:` of the YAML on one sample
+    uv run spectra vision          # 3D reconstruction (vision.backend) + ArUco (legacy `recon`)
+    uv run spectra registration    # HSI→mesh registration (single/roi/batch/sweep)
+    uv run spectra validate        # validation against ground-truth phantoms [run|summary]
+    uv run spectra calibrate       # camera intrinsics + hand-eye [calibration|validation|intrinsics [step]]
+    uv run spectra detect          # standalone 2D ArUco detection
+    uv run spectra viewer          # local 3D viewer
+
+All the `--` options stay available for expert use (`--config`, `--sample`,
+`--date`, `--set`, ...).
 
 Where vision / registration run is decided by `mufasa.enabled` in the YAML:
 true → they are submitted to Mufasa (SLURM) by `spectra/acquisition/remote.py`
@@ -32,8 +36,10 @@ day's stage folder rather than creating a sibling.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -41,6 +47,7 @@ import typer
 import yaml
 from rich import print
 from rich.markup import escape
+from typer.core import TyperGroup
 
 from .config import (
     UnifiedConfig,
@@ -49,11 +56,66 @@ from .config import (
 from .vision.aruco import ARUCO_DICTIONARIES, detect_folder
 from .vision.config import DEFAULT_CONFIG_PATH, load_config as load_vision_only_config
 
+#: Commands shown first by `spectra --help`, in this order.
+MAIN_COMMANDS = ("acquire", "full", "vision", "registration", "validate", "calibrate")
+_MAIN, _OTHER = "Main commands", "Other commands"
+#: Words people type for a command, with the command they mean.
+_COMMAND_HINTS = {
+    "acquisition": "acquire", "acquisizione": "acquire", "acquisire": "acquire",
+    "calibration": "calibrate", "calibrazione": "calibrate", "calibra": "calibrate",
+    "validation": "validate", "validazione": "validate", "valida": "validate",
+    "reconstruction": "vision", "ricostruzione": "vision", "visione": "vision",
+    "register": "registration", "registrazione": "registration", "reg": "registration",
+    "pipeline": "full", "all": "full", "tutto": "full", "completa": "full",
+    "live": "acquire live", "preview": "acquire preview", "verify": "acquire verify",
+    "reset": "acquire reset", "summary": "validate summary", "intrinsics": "calibrate intrinsics",
+}
+
+
+def _suggest(word: str, choices) -> Optional[str]:
+    """Closest of `choices` to a mistyped `word` (None if nothing is close)."""
+    match = difflib.get_close_matches(word.lower(), list(choices), n=1, cutoff=0.6)
+    return match[0] if match else None
+
+
+def _fail(message: str, try_cmd: Optional[str] = None) -> None:
+    """Print a plain error (+ the command to type instead) and exit with code 2."""
+    print(f"[red]{escape(message)}[/red]")
+    if try_cmd:
+        print(f"Try:  [bold]{escape(try_cmd)}[/bold]")
+    raise typer.Exit(code=2)
+
+
+class _SpectraGroup(TyperGroup):
+    """Main commands first in --help; a mistyped command says what to type."""
+
+    def list_commands(self, ctx):
+        names = list(self.commands)
+        return sorted(names, key=lambda n: MAIN_COMMANDS.index(n) if n in MAIN_COMMANDS
+                      else len(MAIN_COMMANDS))
+
+    def resolve_command(self, ctx, args):
+        name = args[0] if args else None
+        if name and not name.startswith("-") and self.get_command(ctx, name) is None:
+            visible = [n for n, c in self.commands.items() if not c.hidden]
+            meant = _COMMAND_HINTS.get(name.lower()) or _suggest(name, visible)
+            _fail(f"`{name}` is not a spectra command.",
+                  f"uv run spectra {meant}" if meant else "uv run spectra --help")
+        return super().resolve_command(ctx, args)
+
+
 app = typer.Typer(
+    cls=_SpectraGroup,
     add_completion=False,
     no_args_is_help=True,
-    help="Unified Spectra pipeline: 3D reconstruction (vision) + HSI registration.",
+    help="SpectraBreast pipeline: robotic acquisition, 3D reconstruction (vision), "
+         "HSI registration, validation. Settings: configs/default.yaml.",
+    epilog="`uv run spectra` with no arguments opens a numbered menu. "
+           "`uv run spectra <command> --help` lists the options of a command.",
 )
+
+#: --config of every command: configs/default.yaml of this repository (any cwd).
+_CONFIG_SHOWN = "configs/default.yaml"
 
 
 # =============================================================================
@@ -287,9 +349,11 @@ def _execute_vision(
     print(f"[green]Vision finished:[/green] {result['run_dir']}")
 
 
-@app.command("vision")
+@app.command("vision", rich_help_panel=_MAIN,
+             short_help="3D reconstruction of the sample (model: vision.backend).")
 def vision_cmd(
-    config: Path = typer.Option(..., "--config", "-c", exists=True, readable=True,
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True, readable=True,
+                                show_default=_CONFIG_SHOWN,
                                 help="YAML config (unified or vision-only)."),
     sample: Optional[str] = typer.Option(None, "--sample",
                                           help="Override sample_name for this run."),
@@ -306,7 +370,8 @@ def vision_cmd(
 
 @app.command("recon", hidden=True)
 def recon_cmd(
-    config: Path = typer.Option(..., "--config", "-c", exists=True, readable=True),
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True, readable=True,
+                                show_default=_CONFIG_SHOWN),
     sample: Optional[str] = typer.Option(None, "--sample"),
     date: Optional[str] = typer.Option(None, "--date"),
     set_override: List[str] = typer.Option([], "--set", "-s"),
@@ -320,9 +385,11 @@ def recon_cmd(
 # registration
 # =============================================================================
 
-@app.command("registration")
+@app.command("registration", rich_help_panel=_MAIN,
+             short_help="HSI → 3D registration of the sample (mode: registration.mode).")
 def registration_cmd(
-    config: Path = typer.Option(..., "--config", "-c", exists=True, readable=True,
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True, readable=True,
+                                show_default=_CONFIG_SHOWN,
                                 help="Unified YAML config (must have a `registration:` section)."),
     sample: Optional[str] = typer.Option(None, "--sample",
                                           help="Override sample_name (also used as output filename prefix)."),
@@ -339,7 +406,9 @@ def registration_cmd(
 ) -> None:
     """Run only the registration stage (on Mufasa if mufasa.enabled; mode from YAML or `--mode`)."""
     if mode and mode not in ("single", "roi", "batch", "sweep"):
-        raise typer.BadParameter(f"Invalid --mode {mode!r}; use single|roi|batch|sweep.")
+        meant = _suggest(mode, ("single", "roi", "batch", "sweep"))
+        _fail(f"--mode {mode!r} is not a registration mode (single | roi | batch | sweep).",
+              f"uv run spectra registration --mode {meant}" if meant else None)
     ovr = _cli_overrides(sample, date, set_override,
                          {"registration.mode": mode} if mode else None)
     cfg = load_unified_config(config).with_overrides(ovr)
@@ -357,9 +426,11 @@ def registration_cmd(
 # full
 # =============================================================================
 
-@app.command("full")
+@app.command("full", rich_help_panel=_MAIN,
+             short_help="Run the `stages:` of the YAML (acquisition → vision → registration).")
 def full_cmd(
-    config: Path = typer.Option(..., "--config", "-c", exists=True, readable=True,
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True, readable=True,
+                                show_default=_CONFIG_SHOWN,
                                 help="Unified YAML config with both `vision:` and `registration:`."),
     sample: Optional[str] = typer.Option(None, "--sample",
                                           help="Override sample_name. Required if YAML uses placeholder."),
@@ -380,7 +451,7 @@ def full_cmd(
     preview: bool = typer.Option(False, "--preview",
                                   help="Acquisition preview: the camera and the robot are read, but the "
                                        "robot does NOT move. Shows the bootstrap and ALL the planned poses "
-                                       "in Rerun (same as `spectra acquire --mode dry-run`), saves nothing "
+                                       "in Rerun (same as `spectra acquire preview`), saves nothing "
                                        "and starts no vision / registration. Then run `spectra full` "
                                        "without it."),
 ) -> None:
@@ -411,7 +482,7 @@ def full_cmd(
             raise typer.BadParameter("--preview needs 'acquisition' in `stages:` (and a PC with "
                                      "the robot, not a SLURM job).")
         print("\\[preview] bootstrap + planned poses, robot NOT moved; nothing is saved.")
-        _run_acquire(config, _ACQUIRE_MODES["preview"], sample=cfg.sample_name, no_viz=no_viz)
+        _run_acquire(config, "preview", sample=cfg.sample_name, no_viz=no_viz)
         print("\\[preview] done. `spectra full` without --preview runs the real acquisition.")
         return
 
@@ -463,7 +534,7 @@ def full_cmd(
 
     if acquire:
         t_acq0 = _time.time()
-        n_saved = _run_acquire(config, [], sample=cfg.sample_name,
+        n_saved = _run_acquire(config, "run", sample=cfg.sample_name,
                                overwrite=overwrite, no_viz=no_viz)
         _record_acquisition(tdir / timing.LOCAL, cfg, t_acq0, _time.time())
         if not n_saved:
@@ -497,25 +568,28 @@ def _record_acquisition(tfile: Path, cfg, t0: float, t1: float) -> None:
 
 
 # =============================================================================
-# acquire — thin wrapper around spectra/acquisition/acquire.py
+# acquire — calls run() of spectra/acquisition/acquire.py (a library)
 # =============================================================================
 
-_ACQUIRE_MODES = {
-    "run": [],                 # full acquisition (robot moves)
-    "verify": ["--verify"],    # check the transformation chain, robot does not move
-    "dry-run": ["--dry-run"],  # bootstrap + pose generation, robot does not move
-    "live": ["--live"],        # live view of the camera only (focus check), no robot
-    "preview": ["--dry-run"],  # same as dry-run: all planned poses in Rerun, robot does not move
-    "reset": ["--reset"],      # reset robot errors and exit
-}
+#: `spectra acquire <mode>` (= acquire.MODES) and the old names still accepted.
+ACQUIRE_MODES = ("run", "verify", "preview", "live", "reset")
+_ACQUIRE_ALIASES = {"dry-run": "preview", "dryrun": "preview", "acquire": "run",
+                    "acquisition": "run", "focus": "live", "camera": "live"}
 
 
-@app.command("acquire")
+@app.command("acquire", rich_help_panel=_MAIN,
+             short_help="Robotic acquisition: run | verify | preview | live | reset.")
 def acquire_cmd(
-    config: Path = typer.Option(Path("configs/default.yaml"), "--config", "-c", exists=True,
-                                readable=True, help="Unified YAML (needs an `acquisition:` section)."),
-    mode: str = typer.Option("run", "--mode", "-m",
-                             help="run | verify | dry-run (= preview) | live | reset"),
+    what: Optional[str] = typer.Argument(
+        None, metavar="[MODE]", show_default=False,
+        help="run (default): acquisition, the robot moves | verify: check the transformation "
+             "chain, robot still | preview: all the planned poses in Rerun, robot still, "
+             "nothing saved | live: camera view only (focus) | reset: reset the robot errors."),
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True,
+                                readable=True, show_default=_CONFIG_SHOWN,
+                                help="Unified YAML (needs an `acquisition:` section)."),
+    mode: Optional[str] = typer.Option(None, "--mode", "-m",
+                                       help="Same as MODE (dry-run = preview)."),
     sample: Optional[str] = typer.Option(None, "--sample",
                                           help="Override sample_name: output in DATA/input_vision/<sample>/."),
     ip: Optional[str] = typer.Option(None, "--ip", help="Robot controller IP (default: acquisition.robot.ip)."),
@@ -523,52 +597,52 @@ def acquire_cmd(
     overwrite: bool = typer.Option(False, "--overwrite",
                                     help="Replace an existing acquisition for the same sample."),
 ) -> None:
-    """Robotic acquisition only (never submits): same as `python spectra/acquisition/acquire.py`.
-    Use `spectra full` to chain vision + registration (here or on Mufasa)."""
-    if mode not in _ACQUIRE_MODES:
-        raise typer.BadParameter(f"--mode must be one of {list(_ACQUIRE_MODES)}, got {mode!r}")
-    _run_acquire(config, _ACQUIRE_MODES[mode], sample=sample, ip=ip,
+    """Robotic acquisition only, on this PC (nothing is sent to Mufasa).
+    `uv run spectra full` chains vision + registration after it."""
+    words = [w for w in (what, mode) if w]
+    names = [_ACQUIRE_ALIASES.get(w.lower(), w.lower()) for w in words]
+    for w, n in zip(words, names):
+        if n not in ACQUIRE_MODES:
+            meant = _suggest(n, ACQUIRE_MODES)
+            _fail(f"`{w}` is not an acquisition mode ({' | '.join(ACQUIRE_MODES)}).",
+                  f"uv run spectra acquire {meant}" if meant else "uv run spectra acquire --help")
+    if len(set(names)) > 1:
+        _fail(f"Two different modes: `{what}` and --mode {mode}. Give only one.",
+              f"uv run spectra acquire {names[0]}")
+    _run_acquire(config, names[0] if names else "run", sample=sample, ip=ip,
                  no_viz=no_viz, overwrite=overwrite)
 
 
 def _run_acquire(
     config: Path,
-    mode_args: List[str],
+    mode: str,
     *,
     sample: Optional[str] = None,
     ip: Optional[str] = None,
     no_viz: bool = False,
     overwrite: bool = False,
 ):
-    """Run acquire.py's main() with the equivalent argv; returns its result
-    (number of saved image/pose pairs for a real acquisition)."""
-    import sys
-
-    argv = ["--config", str(config), *mode_args]
-    if sample:
-        argv += ["--sample", sample]
-    if ip:
-        argv += ["--ip", ip]
-    if no_viz:
-        argv.append("--no-viz")
-    if overwrite:
-        argv.append("--overwrite")
+    """acquire.run(): returns the number of saved image/pose pairs of a real
+    acquisition. The module is loaded by path (flat sibling imports, robot SDK
+    in that folder); it imports no torch / reconstruction model."""
     with open(config, encoding="utf-8") as f:
         _require_acquisition_packages((yaml.safe_load(f) or {}).get("acquisition"))
-    module, script = _load_script("acquire")
-    old_argv = sys.argv
-    sys.argv = [str(script), *argv]
+    module, _ = _load_script("acquire")
     try:
-        return module.main()
-    finally:
-        sys.argv = old_argv
+        return module.run(config, mode, sample=sample, ip=ip, no_viz=no_viz,
+                          overwrite=overwrite)
+    except SystemExit as exc:            # acquire.py reports errors as SystemExit(msg)
+        if exc.code not in (None, 0):
+            print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(code=1) from None
+        raise
 
 
 # =============================================================================
 # detect / viewer / calibrate — kept as-is from Vision
 # =============================================================================
 
-@app.command("detect")
+@app.command("detect", rich_help_panel=_OTHER)
 def detect_cmd(
     input_folder: Path = typer.Argument(..., exists=True, file_okay=False,
                                           help="Folder of RGB images."),
@@ -594,7 +668,7 @@ def detect_cmd(
     print(f"Annotated: [green]{output_folder / 'annotated'}[/green]")
 
 
-@app.command("viewer")
+@app.command("viewer", rich_help_panel=_OTHER)
 def viewer_cmd(
     results_dir: Path = typer.Option(Path("RESULTS"), "--results-dir", "-r"),
     host: str = typer.Option("127.0.0.1", "--host"),
@@ -619,31 +693,89 @@ def viewer_cmd(
 # calibrate — hand-eye + intrinsics of the robot camera (spectra/calibration)
 # =============================================================================
 
-@app.command("calibrate")
+def _calibrate_words(what: Optional[str], step: Optional[str],
+                     modality: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """(modality, step) from `spectra calibrate [MODALITY] [STEP]` and/or
+    --modality (then the first word may be the step, as before)."""
+    from .calibration import STEPS
+
+    modalities = tuple(STEPS)
+    steps = tuple(dict.fromkeys(x for v in STEPS.values() for x in v))
+    cmd = "uv run spectra calibrate"
+
+    def bad_modality(word: str, rest: Optional[str]) -> None:
+        tail = f" {rest}" if rest else ""
+        if word.lower() in ("calibrate", "calibrazione", "calib", "hand-eye", "handeye"):
+            _fail(f"The modality is `calibration`, not `{word}`.", f"{cmd} calibration{tail}")
+        if word in steps:
+            which = "validation" if word == "validate" else "calibration"
+            _fail(f"`{word}` is a step: write the modality before it "
+                  f"({' | '.join(modalities)}).", f"{cmd} {which} {word}")
+        meant = _suggest(word, modalities)
+        _fail(f"`{word}` is not a calibration modality ({' | '.join(modalities)}).",
+              f"{cmd} {meant}{tail}" if meant else f"{cmd} --help")
+
+    if modality is not None:
+        if modality not in modalities:
+            bad_modality(modality, what if what in steps else step)
+        if what is not None and what in modalities:
+            if what != modality:
+                _fail(f"Two different modalities: `{what}` and --modality {modality}.",
+                      f"{cmd} {what}" + (f" {step}" if step else ""))
+        elif what is not None:
+            if step is not None:
+                _fail(f"Too many words: `{what} {step}`.", f"{cmd} {modality} {what}")
+            step = what               # old form: --modality calibration acquire
+        mod = modality
+    elif what is None:
+        return None, None             # the whole procedure
+    elif what in modalities:
+        mod = what
+    else:
+        bad_modality(what, step)
+    if step is not None:
+        if mod == "intrinsics":
+            _fail("`intrinsics` has no steps.", f"{cmd} intrinsics")
+        if step not in STEPS[mod]:
+            meant = _suggest(step, STEPS[mod])
+            _fail(f"`{step}` is not a step of {mod} ({' | '.join(STEPS[mod])}).",
+                  f"{cmd} {mod} {meant or 'full'}")
+    return mod, step
+
+
+@app.command("calibrate", rich_help_panel=_MAIN,
+             short_help="Camera calibration: calibration | validation | intrinsics, then STEP.")
 def calibrate_cmd(
+    what: Optional[str] = typer.Argument(
+        None, metavar="[MODALITY]", show_default=False,
+        help="calibration | validation | intrinsics. Omitted: the whole procedure."),
     step: Optional[str] = typer.Argument(
-        None, help="With --modality calibration: acquire | calibrate | full; "
-                   "with --modality validation: acquire | validate | full (default full)."),
+        None, metavar="[STEP]", show_default=False,
+        help="calibration: acquire | calibrate | full; validation: acquire | validate | full "
+             "(default full); intrinsics: none."),
     modality: Optional[str] = typer.Option(
         None, "--modality", "-m",
-        help="calibration | validation | intrinsics. Omitted: the whole procedure."),
-    config: Path = typer.Option(Path("configs/default.yaml"), "--config", "-c", exists=True,
-                                readable=True, help="Unified YAML (needs a `calibration:` section)."),
+        help="Same as MODALITY (then the first word is the STEP)."),
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True,
+                                readable=True, show_default=_CONFIG_SHOWN,
+                                help="Unified YAML (needs a `calibration:` section)."),
 ) -> None:
-    """Camera calibration on the robot PC. Without --modality: calibration
+    """Camera calibration on the robot PC. Without MODALITY: calibration
     acquisition → intrinsics → hand-eye → validation acquisition → validation,
     for the camera of acquisition.camera.type. Data in DATA/camera_calibration/
-    (RealSense) or DATA/camera_calibration_<type>/ (other cameras)."""
+    (RealSense) or DATA/camera_calibration_<type>/ (other cameras).
+    Examples: `spectra calibrate calibration acquire`, `spectra calibrate validation`."""
     from . import calibration
     from .calibration import common
 
+    modality, step = _calibrate_words(what, step, modality)
     try:
         steps = calibration.plan(modality, step)
     except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from None
+        _fail(str(exc), "uv run spectra calibrate --help")
     cfg = load_unified_config(config)
     if cfg.calibration is None:
-        raise typer.BadParameter(f"{config} has no `calibration:` section.")
+        _fail(f"{config} has no `calibration:` section.")
     if any(s == "acquire" for _, s in steps):
         sdk = Path(__file__).resolve().parent / "acquisition" / "fairino" / "Robot.py"
         need = _missing((_camera_sdk(cfg.acquisition)[1],))
@@ -670,16 +802,19 @@ def calibrate_cmd(
 # validate — validation against ground truth (spectra/validation/)
 # =============================================================================
 
-@app.command("validate")
+@app.command("validate", rich_help_panel=_MAIN,
+             short_help="Validation against the ground-truth phantoms: run | summary.")
 def validate_cmd(
     step: Optional[str] = typer.Argument(
-        None, help="run (default): validate --sample against its vision run | "
-                   "summary: every validated sample under results_root."),
+        None, metavar="[run|summary]", show_default=False,
+        help="run (default): validate the sample against its vision run | "
+             "summary: every validated sample under results_root."),
     modality: Optional[str] = typer.Option(
         None, "--modality", "-m", help="vision (protocol phase 1) | registration (phase 2). "
                                      "Omitted: every modality."),
-    config: Path = typer.Option(Path("configs/default.yaml"), "--config", "-c", exists=True,
-                                readable=True, help="Unified YAML (needs a `validation:` section)."),
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True,
+                                readable=True, show_default=_CONFIG_SHOWN,
+                                help="Unified YAML (needs a `validation:` section)."),
     sample: Optional[str] = typer.Option(None, "--sample", help="Sample to validate, e.g. T1_P1_R1."),
     phantom: Optional[str] = typer.Option(
         None, "--phantom", help="Phantom of the sample, when its name does not say it."),
@@ -699,13 +834,26 @@ def validate_cmd(
     under results_root."""
     from . import validation
 
+    cmd = "uv run spectra validate"
+    if step is not None and step not in validation.STEPS:
+        if step in validation.MODALITIES:
+            _fail(f"`{step}` is a modality: give it with --modality.",
+                  f"{cmd} --modality {step}")
+        meant = _suggest(step, validation.STEPS)
+        _fail(f"`{step}` is not a validation step ({' | '.join(validation.STEPS)}).",
+              f"{cmd} {meant}" if meant else f"{cmd} --help")
+    if modality is not None and modality not in validation.MODALITIES:
+        meant = _suggest(modality, validation.MODALITIES)
+        _fail(f"--modality {modality!r} is not a validation modality "
+              f"({' | '.join(validation.MODALITIES)}).",
+              f"{cmd} --modality {meant}" if meant else f"{cmd} --help")
     try:
         steps = validation.plan(modality, step)
     except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from None
+        _fail(str(exc), f"{cmd} --help")
     cfg0 = load_unified_config(config)
     if cfg0.validation is None:
-        raise typer.BadParameter(f"{config} has no `validation:` section.")
+        _fail(f"{config} has no `validation:` section.")
     extra = ({"validation.cases": {**cfg0.validation.cases, (sample or cfg0.sample_name): phantom}}
              if phantom else None)
     ovr = _cli_overrides(sample, date, set_override, extra)
@@ -713,7 +861,7 @@ def validate_cmd(
     modalities = [m for m, _ in steps]
     what = steps[0][1]
     if all_cases and (sample or phantom):
-        raise typer.BadParameter("--all validates every case: drop --sample / --phantom.")
+        _fail("--all validates every case: drop --sample / --phantom.", f"{cmd} --all")
     print(f"[bold]spectra validate[/bold] — {what}: {', '.join(modalities)}"
           + ("" if what == "summary" else ", every case" if all_cases
              else f", sample {cfg.sample_name!r}"))
@@ -750,11 +898,74 @@ def validate_cmd(
             raise typer.Exit(code=1) from None
 
 
+# =============================================================================
+# Menu — `uv run spectra` with no arguments
+# =============================================================================
+
+#: (label, arguments of `spectra`, uses the sample of the YAML)
+_MENU = (
+    ("Camera calibration (whole procedure)", ["calibrate"], False),
+    ("Acquisition (the robot moves)", ["acquire"], True),
+    ("Acquisition: live camera view only (focus check, no robot)", ["acquire", "live"], False),
+    ("Acquisition: preview of the planned poses (the robot does not move)",
+     ["acquire", "preview"], True),
+    ("Vision only: 3D reconstruction", ["vision"], True),
+    ("Registration only: HSI to 3D reconstruction", ["registration"], True),
+    ("Validation of the sample", ["validate"], True),
+    ("Validation summary of every sample", ["validate", "summary"], False),
+    ("Full pipeline: specify on config.yaml, now is {stages}", ["full"], True),
+)
+
+
+def _menu() -> Optional[List[str]]:
+    """Numbered menu: shows what the YAML says, asks what to run, returns the
+    arguments of the chosen command (None: exit)."""
+    path = DEFAULT_CONFIG_PATH
+    try:
+        cfg = load_unified_config(path)
+    except Exception as exc:
+        print(f"[red]Cannot read {escape(str(path))}:[/red] {escape(str(exc))}")
+        print("Fix the file, then run `uv run spectra` again.")
+        raise typer.Exit(code=1) from None
+    from .orchestrator import run_model
+
+    stages = " → ".join(cfg.stages) if cfg.stages else "(stages: is empty)"
+    where = "Mufasa" if (cfg.mufasa is not None and cfg.mufasa.enabled) else "this PC"
+    print(f"\n[bold]SpectraBreast[/bold] — settings: {escape(str(path))}")
+    print(f"  sample        : [bold]{escape(cfg.sample_name)}[/bold]  (sample_name)")
+    print(f"  model         : {escape(run_model(cfg))}  (vision.backend)")
+    print(f"  vision / reg. : on {where}  (mufasa.enabled)")
+    print("  To change them, edit the file and run `uv run spectra` again.\n")
+    for i, (label, _, _) in enumerate(_MENU, 1):
+        print(f"  [bold]{i}[/bold]  {escape(label.format(stages=stages))}")
+    print("  [bold]0[/bold]  Exit\n")
+    try:
+        while True:
+            raw = typer.prompt(f"Choice [0-{len(_MENU)}]", default="0", show_default=False).strip()
+            if raw.isdigit() and 0 <= int(raw) <= len(_MENU):
+                break
+            print(f"[yellow]Type a number from 0 to {len(_MENU)}.[/yellow]")
+        if raw == "0":
+            return None
+        label, args, uses_sample = _MENU[int(raw) - 1]
+        on = f" on sample [bold]{escape(cfg.sample_name)}[/bold]" if uses_sample else ""
+        print(f"\nCommand: [bold]uv run spectra {' '.join(args)}[/bold]{on}")
+        if not typer.confirm("Start?", default=True):
+            return None
+    except (KeyboardInterrupt, EOFError, typer.Abort):
+        print()
+        return None
+    return list(args)
+
+
 def main(argv: Optional[list[str]] = None) -> None:
-    if argv is None:
-        app(prog_name="spectra")
-    else:
-        app(args=argv, prog_name="spectra")
+    """`spectra` entry point. No arguments in a terminal: the numbered menu."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args and sys.stdin.isatty():
+        args = _menu()
+        if not args:
+            return
+    app(args=args, prog_name="spectra")
 
 
 if __name__ == "__main__":

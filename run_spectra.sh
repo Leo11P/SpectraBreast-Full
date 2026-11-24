@@ -34,18 +34,26 @@ mkdir -p "${UV_CACHE_DIR}" "${PIP_CACHE_DIR}" "${HF_HOME}" "${TORCH_HOME}" "${TM
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # Modello di ricostruzione: DEVE essere lo stesso di vision.backend nel config.
-# Ogni modello ha il suo ambiente (bash Setup_env.sh <modello>).
+# Ogni modello ha il suo ambiente (bash Setup_env.sh <modello>); venv ed extra
+# vengono dal registro spectra/vision/backends/registry.py.
 #   sbatch run_spectra.sh                      -> mast3r
-#   BACKEND=vggt_omega sbatch run_spectra.sh   -> vggt_omega (idem pi3, da3, mapanything)
+#   BACKEND=vggt_omega sbatch run_spectra.sh   -> vggt_omega (idem pi3, da3,
+#                                                 mapanything, dust3r, pow3r, colmap)
 BACKEND="${BACKEND:-mast3r}"
-case "${BACKEND}" in
-    mast3r)     export UV_PROJECT_ENVIRONMENT=.venv;            UV_EXTRAS="--extra processing --extra mast3r" ;;
-    vggt_omega)  export UV_PROJECT_ENVIRONMENT=.venv-vggt_omega;  UV_EXTRAS="--extra processing --extra vggt-omega" ;;
-    pi3)         export UV_PROJECT_ENVIRONMENT=.venv-pi3;         UV_EXTRAS="--extra processing --extra pi3" ;;
-    da3)         export UV_PROJECT_ENVIRONMENT=.venv-da3;         UV_EXTRAS="--extra processing --extra da3" ;;
-    mapanything) export UV_PROJECT_ENVIRONMENT=.venv-mapanything; UV_EXTRAS="--extra processing --extra mapanything" ;;
-    *) echo "ERRORE: BACKEND=${BACKEND} sconosciuto (mast3r | vggt_omega | pi3 | da3 | mapanything)"; exit 1 ;;
-esac
+SPEC=$(python3 - "${BACKEND}" <<'PY'
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("spectra_registry", "spectra/vision/backends/registry.py")
+m = importlib.util.module_from_spec(s); sys.modules["spectra_registry"] = m; s.loader.exec_module(m)
+try:
+    b = m.backend_spec(sys.argv[1])
+except ValueError as e:
+    sys.exit(str(e))
+print(b.venv, " ".join(b.uv_extras))
+PY
+) || { echo "ERRORE: BACKEND=${BACKEND} sconosciuto"; exit 1; }
+export UV_PROJECT_ENVIRONMENT="${SPEC%% *}"
+UV_EXTRAS="--extra processing"
+for e in ${SPEC#* }; do UV_EXTRAS="${UV_EXTRAS} --extra ${e}"; done
 
 if ! command -v uv &> /dev/null; then
     echo "ERRORE: uv non trovato. Esegui prima: bash Setup_env.sh ${BACKEND}"
@@ -72,7 +80,7 @@ uv run ${UV_EXTRAS} spectra full --config configs/default.yaml
 # (vision.output.clean_sfm_cache). Questa passata resta come rete di sicurezza
 # per i job interrotti, dove la pulizia in-process non arriva a girare.
 echo "  Pulizia cache SfM residua (job interrotti)..."
-find RESULTS -name ".mast3r_sfm_cache" -type d -exec rm -rf {} + 2>/dev/null || true
+find RESULTS \( -name ".mast3r_sfm_cache" -o -name ".colmap_cache" \) -type d -exec rm -rf {} + 2>/dev/null || true
 echo "  Fatto."
 
 echo "=============================================="

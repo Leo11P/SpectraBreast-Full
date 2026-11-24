@@ -9,6 +9,12 @@
 #   bash Setup_env.sh pi3           #               -> .venv-pi3
 #   bash Setup_env.sh da3           #               -> .venv-da3
 #   bash Setup_env.sh mapanything   #               -> .venv-mapanything
+#   bash Setup_env.sh dust3r        #               -> .venv (come mast3r: usa mast3r/dust3r)
+#   bash Setup_env.sh pow3r         #               -> .venv (come mast3r: usa pow3r/ clonato)
+#   bash Setup_env.sh colmap        #               -> .venv-colmap
+#
+# Ambiente ed extra di ogni modello vengono dal registro
+# spectra/vision/backends/registry.py (le stesse informazioni usate dai job).
 #
 # Rilanciarlo e' sicuro (aggiorna l'ambiente). Dopo una modifica di
 # pyproject.toml rilanciarlo per i modelli che si usano.
@@ -16,14 +22,25 @@
 set -euo pipefail
 
 BACKEND="${1:-mast3r}"
-case "${BACKEND}" in
-    mast3r)     VENV=".venv";            EXTRA="mast3r" ;;
-    vggt_omega)  VENV=".venv-vggt_omega";  EXTRA="vggt-omega" ;;
-    pi3)         VENV=".venv-pi3";         EXTRA="pi3" ;;
-    da3)         VENV=".venv-da3";         EXTRA="da3" ;;
-    mapanything) VENV=".venv-mapanything"; EXTRA="mapanything" ;;
-    *) echo "ERRORE: modello '${BACKEND}' sconosciuto (mast3r | vggt_omega | pi3 | da3 | mapanything)"; exit 1 ;;
-esac
+# La repo e' la cartella di questo script (su Mufasa ~/SpectraBreast-Full,
+# in locale ovunque sia clonata); REPO_DIR=... la sovrascrive.
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+cd "${REPO_DIR}"
+
+# venv + extra del modello dal registro (Python puro, nessun pacchetto serve)
+SPEC=$(python3 - "${BACKEND}" <<'PY'
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("spectra_registry", "spectra/vision/backends/registry.py")
+m = importlib.util.module_from_spec(s); sys.modules["spectra_registry"] = m; s.loader.exec_module(m)
+try:
+    b = m.backend_spec(sys.argv[1])
+except ValueError as e:
+    sys.exit(str(e))
+print(b.venv, " ".join(b.uv_extras))
+PY
+) || { echo "ERRORE: modello '${BACKEND}' sconosciuto"; exit 1; }
+VENV="${SPEC%% *}"
+EXTRA="${SPEC#* }"
 
 echo "=============================================="
 echo "  Setup ambiente Spectra (uv, no Singularity)"
@@ -31,9 +48,6 @@ echo "  Modello : ${BACKEND}  ->  ${VENV}  (--extra processing --extra ${EXTRA})
 echo "  User    : ${USER}"
 echo "  Start   : $(date)"
 echo "=============================================="
-
-REPO_DIR="${HOME}/SpectraBreast-Full"
-cd "${REPO_DIR}"
 
 # --- Cache nella home (mai in /tmp) ------------------------------------------
 export UV_CACHE_DIR="${HOME}/.cache/uv"
@@ -68,7 +82,16 @@ else
 fi
 
 # --- 2. Codice del modello ----------------------------------------------------
-if [ "${BACKEND}" = "mast3r" ]; then
+# mast3r, dust3r e pow3r condividono l'ambiente .venv (extra mast3r): stesse
+# dipendenze, codice clonato nella repo.
+USES_MAST3R_ENV=false
+[ "${EXTRA}" = "mast3r" ] && USES_MAST3R_ENV=true
+if [ "${BACKEND}" = "pow3r" ] && [ ! -d "${REPO_DIR}/pow3r/dust3r/dust3r" ]; then
+    echo "ERRORE: ${REPO_DIR}/pow3r non trovato (o senza submodule dust3r)."
+    echo "  git clone --recursive https://github.com/naver/pow3r ${REPO_DIR}/pow3r"
+    exit 1
+fi
+if [ "${USES_MAST3R_ENV}" = true ]; then
     MAST3R_DIR="${REPO_DIR}/mast3r"
     ASMK_DIR="${REPO_DIR}/mast3r/asmk"
     if [ ! -d "${MAST3R_DIR}" ]; then
@@ -80,6 +103,10 @@ if [ "${BACKEND}" = "mast3r" ]; then
         exit 1
     fi
     echo "[2/5] mast3r e asmk trovati."
+    if [ "${BACKEND}" = "dust3r" ] && [ ! -d "${MAST3R_DIR}/dust3r/dust3r" ]; then
+        echo "ERRORE: ${MAST3R_DIR}/dust3r vuoto: git -C ${MAST3R_DIR} submodule update --init --recursive"
+        exit 1
+    fi
 else
     echo "[2/5] ${BACKEND}: il codice arriva con l'extra ${EXTRA} (pyproject.toml)."
 fi
@@ -90,7 +117,7 @@ echo "[3/5] uv sync ${UV_EXTRAS[*]}  (in ${VENV})..."
 # NB: un `uv sync` senza questi --extra li RIMUOVEREBBE.
 uv sync "${UV_EXTRAS[@]}"
 
-if [ "${BACKEND}" = "mast3r" ]; then
+if [ "${USES_MAST3R_ENV}" = true ]; then
     # Installa dipendenze mast3r e dust3r (usa 'uv run pip', non 'pip' direttamente)
     uv run "${UV_EXTRAS[@]}" pip install --no-cache-dir -r "${MAST3R_DIR}/requirements.txt"
     if [ -f "${MAST3R_DIR}/dust3r/requirements.txt" ]; then
@@ -154,7 +181,7 @@ for v in os.environ['VGGT_VARIANTS'].split():
         print(f'  pesi {v}: NON scaricati ({type(e).__name__}). Accesso su https://huggingface.co/{repo} + uv run hf auth login, poi rilancia.')
 " || true
 fi
-if [ "${BACKEND}" = "pi3" ] || [ "${BACKEND}" = "da3" ] || [ "${BACKEND}" = "mapanything" ]; then
+if [ "${BACKEND}" = "pi3" ] || [ "${BACKEND}" = "da3" ] || [ "${BACKEND}" = "mapanything" ] || [ "${BACKEND}" = "dust3r" ]; then
     # Pesi dal Hugging Face Hub nella cache HF_HOME (la stessa dei job), cosi'
     # i job non li scaricano. Solo la variante di default; altre con
     # MODEL_VARIANTS="x base" bash Setup_env.sh pi3 (nomi = vision.<modello>.variant).
@@ -171,6 +198,22 @@ for v in (os.environ['MODEL_VARIANTS'].split() or [default]):
     except Exception as e:
         print(f'  pesi {v}: NON scaricati ({type(e).__name__}: {e})')
 " || true
+fi
+
+if [ "${BACKEND}" = "pow3r" ]; then
+    # Checkpoint rilasciato (~2.5 GB), non su Hugging Face: in pow3r/checkpoints/
+    CKPT_DIR="${REPO_DIR}/pow3r/checkpoints"
+    CKPT="${CKPT_DIR}/Pow3R_ViTLarge_BaseDecoder_512_linear.pth"
+    if [ ! -f "${CKPT}" ]; then
+        mkdir -p "${CKPT_DIR}"
+        echo "  pesi pow3r: download in ${CKPT}..."
+        curl -fL -o "${CKPT}.part" \
+            https://download.europe.naverlabs.com/ComputerVision/Pow3R/Pow3R_ViTLarge_BaseDecoder_512_linear.pth \
+            && mv "${CKPT}.part" "${CKPT}" \
+            || echo "  pesi pow3r: NON scaricati (rete?). Copia il .pth in ${CKPT_DIR}/ e rilancia."
+    else
+        echo "  pesi pow3r: ${CKPT}"
+    fi
 fi
 
 # --- 5. Verifica cv2.aruco (rileva subito un eventuale conflitto opencv) -----
