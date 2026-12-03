@@ -51,7 +51,7 @@ JOG_MAX = {"joint": 10.0, "base": 20.0, "tool": 20.0}
 
 def load_poses() -> dict:
     try:
-        return json.loads(POSES.read_text())
+        return json.loads(POSES.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -60,7 +60,7 @@ def save_poses(p: dict) -> None:
     """Atomic: a crash mid-write never loses the saved poses (kept across launches)."""
     POSES.parent.mkdir(parents=True, exist_ok=True)
     tmp = POSES.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(p, indent=2))
+    tmp.write_text(json.dumps(p, indent=2), encoding="utf-8")
     tmp.replace(POSES)
 
 

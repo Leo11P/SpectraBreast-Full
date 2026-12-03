@@ -220,7 +220,7 @@ def t_calibration(ctx):
     msg = f"{kind}: hand-eye |t| = {dist:.1f} mm"
     intr = base / "intrinsics" / "intrinsics_opencv.json"
     if intr.exists():
-        d = json.loads(intr.read_text())
+        d = json.loads(intr.read_text(encoding="utf-8"))
         K = np.asarray(d.get("K") or d.get("camera_matrix"), float).reshape(3, 3)
         w, h = int(cfg.get("width", 0)), int(cfg.get("height", 0))
         if w and not (0 < K[0, 2] < w and 0 < K[1, 2] < h):
@@ -239,7 +239,7 @@ def t_urdf(ctx):
     if not urdf.exists():
         raise AssertionError("URDF missing: scripts/get_fairino_urdf.sh")
     import re
-    text = urdf.read_text()
+    text = urdf.read_text(encoding="utf-8")
     meshes = re.findall(r'filename="package://([^"]+)"', text)
     missing = [m for m in meshes if not (acq / m).exists()]
     if missing:
@@ -248,7 +248,7 @@ def t_urdf(ctx):
     if not painted.exists():
         return (f"{len(meshes)} meshes OK (no painted URDF: plain grey 3D view; "
                 "uv run python scripts/paint_fr5_urdf.py)"), {"meshes": len(meshes)}
-    pm = re.findall(r'filename="package://([^"]+)"', painted.read_text())
+    pm = re.findall(r'filename="package://([^"]+)"', painted.read_text(encoding="utf-8"))
     missing = [m for m in pm if not (acq / m).exists()]
     if missing:
         raise AssertionError(f"painted URDF: {len(missing)} meshes missing, e.g. {missing[0]} "
@@ -1067,7 +1067,7 @@ def main(ids: list[str], group: str | None = None, list_only: bool = False,
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                   "results": results}, indent=2, default=str))
+                                   "results": results}, indent=2, default=str), encoding="utf-8")
     except OSError:
         pass
     n = {s: sum(r["status"] == s for r in results) for s in ("pass", "fail", "skip", "error")}

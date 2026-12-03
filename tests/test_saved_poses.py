@@ -74,6 +74,6 @@ def test_save_rename_delete_persist(tmp_path, monkeypatch):
                 ["above_phantom"]
 
     asyncio.run(first_launch())
-    assert json.loads((tmp_path / "poses.json").read_text())["above_phantom"]["joints"] == \
+    assert json.loads((tmp_path / "poses.json").read_text(encoding="utf-8"))["above_phantom"]["joints"] == \
         [1, 2, 3, 4, 5, 6]
     asyncio.run(second_launch())
