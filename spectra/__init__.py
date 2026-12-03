@@ -22,6 +22,12 @@ Vision-only convenience (legacy compatibility, mirrors the original
 
 from __future__ import annotations
 
+# Windows: UTF-8 stdout/stderr on pipes (the Fairino SDK prints Chinese) and
+# CTRL_BREAK -> KeyboardInterrupt (the TUI's Ctrl-C). No-op on macOS / Linux.
+from .oscompat import install_windows_stdio_and_break as _win_fix
+
+_win_fix()
+
 # -------- Unified config + orchestrator --------------------------------------
 from .config import (
     ArucoConfig,

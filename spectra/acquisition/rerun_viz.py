@@ -26,7 +26,7 @@ SHOW_COLLISION_BOXES = True
 MIN_Z_MM = 120.0
 T_CAM2GRIPPER = np.eye(4)
 PINHOLE_K = None                  # 3x3 intrinsics for the live pinhole (None = generic guess)
-CAM_PINHOLE_DISTANCE_M = 0.12
+CAM_PINHOLE_DISTANCE_M = 0.075
 COLLISION_EDGE_RADIUS_M = 0.0015  # collision box border (Boxes3D)
 FLOOR_LINE_RADIUS_M = -1.5        # floor grid lines (negative = screen px)
 PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
@@ -34,6 +34,18 @@ PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
 PACKAGE_PREFIX = "package://fairino_description/"
 JOINT_NAMES = ("j1", "j2", "j3", "j4", "j5", "j6")
 WORLD_ROOT = "world"  # root of the 3D entities in the Rerun viewer
+
+
+def rerun_executable():
+    """Path of the Rerun viewer bundled with rerun-sdk (rerun_cli/rerun), or None.
+    rr.spawn() looks for `rerun` on PATH, which is missing when the venv's
+    python is started directly (TUI, IDE): pass this as executable_path."""
+    try:
+        import rerun_cli
+        exe = os.path.join(os.path.dirname(rerun_cli.__file__), "rerun")
+        return exe if os.path.exists(exe) else None
+    except ImportError:
+        return None
 
 
 def _resolve_mesh_paths(urdf_path):
@@ -193,7 +205,9 @@ def _log_camera_frame(col_model, joints_deg):
             camera_xyz=rr.ViewCoordinates.RDF,  # OpenCV / RealSense: +X right, +Y down, +Z fwd
             image_plane_distance=CAM_PINHOLE_DISTANCE_M,
             color=[255, 0, 0, 255],
-            parent_frame="wrist3_link",
-            child_frame="camera_optical",
+            # the pinhole projects the image plane (camera_image) into the
+            # camera frame; the live image is logged in camera_image
+            parent_frame="camera_optical",
+            child_frame="camera_image",
         ),
     )

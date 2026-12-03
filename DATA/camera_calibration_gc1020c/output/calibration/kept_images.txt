@@ -1,0 +1,34 @@
+# Kept images: 30/31
+# Flipped origin: 0
+
+OK        img0001.png  
+OK        img0002.png  
+OK        img0003.png  
+OK        img0004.png  
+OK        img0005.png  
+OK        img0006.png  
+OK        img0007.png  
+OK        img0008.png  
+OK        img0009.png  
+OK        img0010.png  
+OK        img0011.png  
+OK        img0012.png  
+OK        img0013.png  
+OK        img0014.png  
+OK        img0015.png  
+OK        img0016.png  
+OK        img0017.png  
+OK        img0018.png  
+OK        img0019.png  
+OK        img0020.png  
+OK        img0021.png  
+OK        img0022.png  
+OK        img0031.png  
+OUTLIER   img0033.png  
+OK        img0034.png  
+OK        img0035.png  
+OK        img0036.png  
+OK        img0037.png  
+OK        img0038.png  
+OK        img0039.png  
+OK        img0040.png  

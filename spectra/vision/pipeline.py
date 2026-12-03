@@ -85,6 +85,11 @@ class ReconstructionResult:
 
 def _log_step(msg: str) -> None:
     print(f"[bold cyan]{msg}[/bold cyan]")
+    import re as _re
+    m = _re.match(r"Step (\d+)/(\d+) - (.*)", msg)
+    if m:  # TUI progress bar (spectra/progress.py; no-op outside the TUI)
+        from ..progress import phase as _phase
+        _phase("vision", m.group(3), k=int(m.group(1)), n=int(m.group(2)), sub=m.group(3))
 
 
 def _log_surface_cloud_open3d_web(
@@ -435,8 +440,9 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
         if not any(_log_flags):
             print("[yellow]Rerun: enabled, but every rerun.log_* flag is false: "
                   "the recording will contain no data.[/yellow]")
+        from ..acquisition.rerun_hub import APP_VISION
         init_rerun(
-            "Spectra_Reconstruction",
+            APP_VISION,
             int(cfg.rerun.grpc_port),
             rrd_path=rrd_path,
             live_viewer=bool(cfg.rerun.live_viewer),

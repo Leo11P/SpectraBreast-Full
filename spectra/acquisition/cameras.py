@@ -15,11 +15,17 @@
 #    grab_depth()          depth aligned to colour, uint16 mm (None = no depth)
 #    factory_intrinsics()  (K, D, model), or None if the camera has none
 #    stop()
+#  The GC1020C has two drivers (`acquisition.camera.gc1020c.driver`):
+#    vimba  : Vimba X + vmbpy (Windows / Linux; Allied Vision's own SDK)
+#    aravis : Aravis + PyGObject (macOS, where vmbpy has no build:
+#             `brew install aravis` + `uv pip install pygobject`)
+#    auto   : (default) vimba if vmbpy is importable, else aravis
 #  The GC1020C also reconnects by itself if the stream is lost (cable pulled,
 #  camera power-cycled): see VimbaCamera._recover.
 #  Imported "flat" like the other modules of this folder (no `spectra`
 #  package); each camera SDK is imported only when that camera is opened.
 # =============================================================================
+import sys
 import threading
 import time
 
@@ -28,6 +34,27 @@ import numpy as np
 CAMERA_TYPES = ("realsense", "gc1020c")
 #: Python module each camera needs (checked by the CLI before the robot moves).
 SDK_MODULE = {"realsense": "pyrealsense2", "gc1020c": "vmbpy"}
+
+
+def gc1020c_driver(cam_cfg=None):
+    """'vimba' or 'aravis' for the GC1020C (see the header): the configured
+    `driver`, or with 'auto' / unset the first whose Python module is there."""
+    import importlib.util
+    want = str((cam_cfg or {}).get("driver") or "auto").strip().lower()
+    if want in ("vimba", "aravis"):
+        return want
+    if want != "auto":
+        raise SystemExit(f"[gc1020c] driver must be auto | vimba | aravis, got {want!r}")
+    if importlib.util.find_spec("vmbpy") is not None:
+        return "vimba"
+    return "aravis" if importlib.util.find_spec("gi") is not None else "vimba"
+
+
+def sdk_module(cam_cfg):
+    """Python module the selected camera needs (checked by the CLI)."""
+    if cam_cfg["type"] == "gc1020c":
+        return "gi" if gc1020c_driver(cam_cfg) == "aravis" else "vmbpy"
+    return SDK_MODULE[cam_cfg["type"]]
 
 
 def resolve_camera_cfg(camera):
@@ -62,6 +89,8 @@ def open_camera(cam_cfg, depth=None, rs_color_settings=None):
     exposure / gain / white balance of `calibration.camera` (RealSense only)."""
     if cam_cfg["type"] == "realsense":
         return RealSenseCamera(cam_cfg, depth=depth, color_settings=rs_color_settings)
+    if gc1020c_driver(cam_cfg) == "aravis":
+        return AravisCamera(cam_cfg)
     return VimbaCamera(cam_cfg)
 
 
@@ -532,3 +561,237 @@ class VimbaCamera:
         if vmb is not None:
             try: vmb.__exit__(None, None, None)
             except Exception: pass
+
+
+# -----------------------------------------------------------------------------
+#  Prosilica GC1020C through Aravis (macOS)
+# -----------------------------------------------------------------------------
+def _link_mtu(ip):
+    """MTU of the local interface that routes to `ip` (macOS / Linux), or None."""
+    import re
+    import subprocess
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["route", "-n", "get", ip], capture_output=True, text=True,
+                                 timeout=2).stdout
+            iface = re.search(r"interface:\s*(\S+)", out).group(1)
+            out = subprocess.run(["ifconfig", iface], capture_output=True, text=True,
+                                 timeout=2).stdout
+        else:
+            out = subprocess.run(["ip", "route", "get", ip], capture_output=True, text=True,
+                                 timeout=2).stdout
+            iface = re.search(r"dev\s+(\S+)", out).group(1)
+            out = open(f"/sys/class/net/{iface}/mtu").read()
+            return int(out.strip())
+        return int(re.search(r"mtu\s+(\d+)", out).group(1))
+    except Exception:
+        return None
+
+
+class AravisCamera(VimbaCamera):
+    """The GC1020C through Aravis (open-source GigE Vision library), for macOS
+    where Vimba X / vmbpy are not available. Same behaviour as VimbaCamera
+    (grab / latest / peek / reconnection are inherited): only opening,
+    configuring and receiving frames differ. A thread pops buffers from the
+    Aravis stream and keeps the newest complete frame as BGR8.
+    Setup: `brew install aravis` and PyGObject in the venv
+    (`PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig uv pip install "pygobject<3.52"`).
+    On macOS the terminal app needs Privacy & Security -> Local Network."""
+
+    #: GenICam pixel format -> conversion to BGR8 (preferred order first)
+    _FORMATS = ("BGR8Packed", "BGR8", "RGB8Packed", "RGB8", "BayerRG8", "Mono8")
+
+    def __init__(self, cfg):
+        try:
+            import gi
+            gi.require_version("Aravis", "0.8")
+            from gi.repository import Aravis
+        except Exception as e:
+            raise SystemExit(f"[gc1020c] cannot load Aravis ({e}). On macOS: `brew install "
+                             "aravis` and `PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig "
+                             "uv pip install 'pygobject<3.52'`.") from e
+        self._A = Aravis
+        self._cfg = dict(cfg)
+        self.timeout_s = float(cfg.get("frame_timeout_ms") or 10000) / 1000.0
+        rt = cfg.get("reconnect_timeout_s")
+        self.reconnect_s = 600.0 if rt is None else float(rt)
+        self._cond = threading.Condition()
+        self._idx, self._img, self._err, self._n_bad = 0, None, None, 0
+        self._t_img = 0.0
+        self._cam = self._stream = self._thread = None
+        self._run = False
+        self._open()
+
+    def _open(self):
+        A, cfg = self._A, self._cfg
+        self._err, self._n_bad = None, 0
+        ident = cfg.get("id")
+        try:
+            A.update_device_list()
+            n = A.get_n_devices()
+            seen = [A.get_device_id(i) for i in range(n)]
+            if not ident:
+                if n == 0:
+                    raise SystemExit("[gc1020c] no camera found by Aravis. Check the camera power, "
+                                     "that this PC's adapter is on the camera's subnet (camera "
+                                     "192.168.1.121 -> PC 192.168.1.50/24) and, on macOS, the "
+                                     "Local Network permission of the terminal app.")
+                if n > 1:
+                    raise SystemExit(f"[gc1020c] more than one camera ({seen}): set "
+                                     "acquisition.camera.gc1020c.id")
+            try:
+                self._cam = A.Camera.new(str(ident) if ident else None)
+            except Exception as e:
+                raise SystemExit(f"[gc1020c] cannot open camera {ident or seen[0]!r} ({e}). Is "
+                                 "another program streaming from it? On macOS: Local Network "
+                                 f"permission for this terminal app. Aravis sees: {seen}") from None
+            self._configure(cfg)
+            _, _, self.w, self.h = self._cam.get_region()
+            if (self.w, self.h) != (int(cfg["width"]), int(cfg["height"])):
+                raise SystemExit(f"[gc1020c] the camera streams {self.w}x{self.h} but "
+                                 f"acquisition.camera.gc1020c is {cfg['width']}x{cfg['height']}: "
+                                 "fix width/height (the intrinsics must match too).")
+            self._stream = self._cam.create_stream(None, None)
+            for prop, val in (("socket-buffer", A.GvStreamSocketBuffer.AUTO),
+                              ("packet-resend", A.GvStreamPacketResend.ALWAYS)):
+                try: self._stream.set_property(prop, val)
+                except Exception: pass
+            payload = self._cam.get_payload()
+            for _ in range(8):
+                self._stream.push_buffer(A.Buffer.new_allocate(payload))
+            self._cam.start_acquisition()
+            self._run = True
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="aravis-gc1020c")
+            self._thread.start()
+            if self._next(0, max(self.timeout_s, 5.0))[0] is None:
+                raise SystemExit(f"[gc1020c] no complete frame from the camera "
+                                 f"({self._n_bad} incomplete). Incomplete frames usually mean "
+                                 "packets too large for the link: set "
+                                 "acquisition.camera.gc1020c.packet_size: 1500.")
+        except BaseException:
+            self.stop()
+            raise
+        print(f"[gc1020c] {self._cam.get_model_name()} (Aravis) streaming "
+              f"{self.w}x{self.h} ({self._fmt})")
+
+    def _set(self, label, candidates):
+        for name, value in candidates:
+            try:
+                if not self._cam.is_feature_available(name):
+                    continue
+            except Exception:
+                continue
+            try:
+                if isinstance(value, str):
+                    self._cam.set_string(name, value)
+                elif isinstance(value, float):
+                    self._cam.set_float(name, value)
+                else:
+                    self._cam.set_integer(name, int(value))
+                print(f"[gc1020c] {name} = {value}")
+            except Exception as e:
+                print(f"[gc1020c] warning: cannot set {name} = {value} ({e})")
+            return
+        print(f"[gc1020c] {label}: not supported by this camera")
+
+    def _configure(self, cfg):
+        cam = self._cam
+        ps = cfg.get("packet_size")
+        try:
+            if ps:
+                cam.gv_set_packet_size(int(ps))
+            else:
+                # Aravis' negotiation can report 9000 on a 1500-MTU link (USB
+                # adapters): never exceed the MTU of the interface to the camera
+                auto = int(cam.gv_auto_packet_size() or 1500)
+                mtu = _link_mtu(cam.get_device().get_device_address().to_string().rsplit(":", 1)[0])
+                if mtu and auto > mtu:
+                    cam.gv_set_packet_size(mtu)
+            print(f"[gc1020c] packet size: {cam.gv_get_packet_size()} B")
+        except Exception as e:
+            print(f"[gc1020c] packet size not set ({e}): camera value kept")
+
+        fmts = list(cam.dup_available_pixel_formats_as_strings())
+        want = cfg.get("pixel_format")
+        if want:
+            if want not in fmts:
+                raise SystemExit(f"[gc1020c] pixel_format {want!r} not available, the camera "
+                                 f"offers {fmts}")
+            fmt = want
+        else:
+            fmt = next((f for f in self._FORMATS if f in fmts), None)
+            if fmt is None:
+                raise SystemExit(f"[gc1020c] no supported pixel format in {fmts}")
+        if fmt not in self._FORMATS:
+            raise SystemExit(f"[gc1020c] pixel_format {fmt!r}: the Aravis driver handles "
+                             f"{list(self._FORMATS)}")
+        cam.set_pixel_format_from_string(fmt)
+        self._fmt = fmt
+
+        exp = cfg.get("exposure_us")
+        if exp is None:
+            self._set("auto exposure", [("ExposureAuto", "Continuous")])
+        else:
+            self._set("auto exposure", [("ExposureAuto", "Off")])
+            self._set("exposure", [("ExposureTimeAbs", float(exp)), ("ExposureTime", float(exp))])
+        gain = cfg.get("gain_db")
+        if gain is None:
+            self._set("auto gain", [("GainAuto", "Continuous")])
+        else:
+            self._set("auto gain", [("GainAuto", "Off")])
+            self._set("gain", [("Gain", float(gain)), ("GainAbs", float(gain)),
+                               ("GainRaw", int(round(float(gain))))])
+        wb = "Continuous" if cfg.get("white_balance_auto", True) else "Off"
+        self._set("auto white balance", [("BalanceWhiteAuto", wb)])
+        try:
+            cam.set_acquisition_mode(self._A.AcquisitionMode.CONTINUOUS)
+        except Exception:
+            pass
+
+    def _to_bgr(self, buf):
+        import cv2
+        data = np.frombuffer(buf.get_data(), dtype=np.uint8)
+        w, h, f = self.w, self.h, self._fmt
+        if f.startswith(("BGR8", "RGB8")):
+            img = data[: w * h * 3].reshape(h, w, 3)
+            return img.copy() if f.startswith("BGR") else img[:, :, ::-1].copy()
+        raw = data[: w * h].reshape(h, w)
+        if f == "BayerRG8":                       # GenICam RG == OpenCV "BG" naming
+            return cv2.cvtColor(raw, cv2.COLOR_BayerBG2BGR)
+        return cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+
+    def _loop(self):
+        """Receiving thread: newest complete frame -> self._img."""
+        A, stream = self._A, self._stream
+        while self._run:
+            buf = stream.timeout_pop_buffer(200_000)      # microseconds
+            if buf is None:
+                continue
+            try:
+                if buf.get_status() == A.BufferStatus.SUCCESS:
+                    img = self._to_bgr(buf)
+                    with self._cond:
+                        self._idx += 1
+                        self._img = img
+                        self._t_img = time.time()
+                        self._cond.notify_all()
+                else:
+                    self._n_bad += 1
+            except Exception as e:
+                with self._cond:
+                    self._err = e
+                    self._cond.notify_all()
+            finally:
+                stream.push_buffer(buf)
+
+    def stop(self):
+        self._run = False
+        t, self._thread = self._thread, None
+        cam = self._cam
+        if cam is not None:
+            try: cam.stop_acquisition()
+            except Exception: pass
+        if t is not None:
+            t.join(timeout=2.0)
+        self._stream = None
+        self._cam = None
