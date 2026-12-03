@@ -6,7 +6,7 @@ def test_limits_match_urdf():
     import math
     import re
     urdf = (selftest.REPO / "spectra/acquisition/fairino_description/urdf/"
-            "fairino5_v6.urdf").read_text()
+            "fairino5_v6.urdf").read_text(encoding="utf-8")
     lim = re.findall(r'lower="([-\d.]+)"\s+upper="([-\d.]+)"', urdf)
     assert len(lim) == 6
     for (lo, hi), (dlo, dhi) in zip(lim, hw.JOINT_LIMITS_DEG):

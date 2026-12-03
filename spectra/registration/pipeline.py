@@ -64,7 +64,7 @@ def load_envi(hdr_path):
     meta : dict  parsed header key/value pairs
     """
     meta = {}
-    with open(hdr_path, 'r') as f:
+    with open(hdr_path, 'r', encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if '=' in line:
@@ -314,7 +314,7 @@ def load_aruco_3d_json(json_path, scale_m_to_mm=True):
     aruco_3d : dict { marker_id (int): corners (4,3) float32 }  in mm
     meta     : full parsed JSON dict
     """
-    with open(json_path, 'r') as f:
+    with open(json_path, 'r', encoding="utf-8") as f:
         meta = json.load(f)
     scale    = 1000.0 if scale_m_to_mm else 1.0
     aruco_3d = {}
@@ -1280,7 +1280,7 @@ def _export_csv_streaming(cube, xyz_flat, valid_idx, H_inv32, W_r,
     header = "X_mm,Y_mm,Z_mm," + ",".join(band_hdr)
     chunk  = 50_000
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with open(output_path, 'w') as f:
+    with open(output_path, 'w', encoding="utf-8") as f:
         f.write(header + "\n")
         for s in range(0, n_out, chunk):
             e      = min(s + chunk, n_out)

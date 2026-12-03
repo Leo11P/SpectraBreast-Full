@@ -40,11 +40,11 @@ def _store_factory_intrinsics(cfg, cam):
     path = cfg["_paths"]["intr_realsense"]
     new = common.realsense_intrinsics(cam.profile, cam.rs)
     if not os.path.exists(path):
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(new, f, indent=2)
         print(f"[Intrinsics] factory values saved to {path}")
         return
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         old = json.load(f)
     if not np.allclose(np.array(old["K"]), np.array(new["K"]), atol=1e-3):
         print(f"[Intrinsics] WARNING: {path} differs from the connected camera "
@@ -198,7 +198,7 @@ def run(cfg, which):
 
             tag = f"{n_next:04d}"
             cv.imwrite(os.path.join(save_dir, f"img{tag}.png"), snap)
-            with open(os.path.join(save_dir, f"posa{tag}.txt"), "w") as fp:
+            with open(os.path.join(save_dir, f"posa{tag}.txt"), "w", encoding="utf-8") as fp:
                 fp.write(",".join(f"{v:.6f}" for v in tcp))
             saved += 1
             n_next += 1

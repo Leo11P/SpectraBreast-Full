@@ -27,12 +27,15 @@ def test_interrupt_reaches_child_and_utf8_survives_the_pipe():
         first = p.stdout.readline().decode("utf-8")
         assert "机器人 READY" in first, first
         time.sleep(0.3)
-        oscompat.signal_group(p, "int")
+        how = oscompat.signal_group(p, "int")
         out, _ = p.communicate(timeout=15)
     finally:
         if p.poll() is None:
             oscompat.signal_group(p, "kill")
-    assert "GOT-INT" in out.decode("utf-8", "replace")
+    if how == "int":                       # POSIX, or Windows with a console
+        assert "GOT-INT" in out.decode("utf-8", "replace")
+    else:                                  # Windows without a console (CI): tree killed
+        assert how == "kill" and oscompat.WINDOWS and p.returncode is not None
 
 
 def test_kill_ends_the_child():

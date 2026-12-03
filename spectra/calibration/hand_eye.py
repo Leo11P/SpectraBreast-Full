@@ -170,8 +170,8 @@ def format_residuals(names, rot_dev, tr_dev, rot_sigma=2.0):
 def save_outputs(out_dir, R, t, pairs, choice, mask, names, info):
     np.savetxt(os.path.join(out_dir, "cam2gripper.txt"), _T(R, t), fmt="%.10f")
 
-    with open(os.path.join(out_dir, "matrici_4x4.txt"), "w") as fcam, \
-         open(os.path.join(out_dir, "gripper2base.txt"), "w") as fgb:
+    with open(os.path.join(out_dir, "matrici_4x4.txt"), "w", encoding="utf-8") as fcam, \
+         open(os.path.join(out_dir, "gripper2base.txt"), "w", encoding="utf-8") as fgb:
         for (Rg, tg, c1, c2), ch, m in zip(pairs, choice, mask):
             if not m:
                 continue
@@ -181,7 +181,7 @@ def save_outputs(out_dir, R, t, pairs, choice, mask, names, info):
             np.savetxt(fgb, _T(Rg, tg), fmt="%.6f")
             fgb.write("\n")
 
-    with open(os.path.join(out_dir, "kept_images.txt"), "w") as fk:
+    with open(os.path.join(out_dir, "kept_images.txt"), "w", encoding="utf-8") as fk:
         fk.write(f"# Kept images: {sum(mask)}/{len(pairs)}\n")
         fk.write(f"# Flipped origin: {sum(c for c, m in zip(choice, mask) if m)}\n\n")
         for ch, m, name in zip(choice, mask, names):
@@ -189,7 +189,7 @@ def save_outputs(out_dir, R, t, pairs, choice, mask, names, info):
             flip = "flipped" if (m and ch == 1) else ""
             fk.write(f"{status:8s}  img{name}.png  {flip}\n")
 
-    with open(os.path.join(out_dir, "intrinsics_used.json"), "w") as f:
+    with open(os.path.join(out_dir, "intrinsics_used.json"), "w", encoding="utf-8") as f:
         json.dump(info, f, indent=2)
     print(f"[Output] cam2gripper.txt, matrici_4x4.txt, gripper2base.txt, "
           f"kept_images.txt, intrinsics_used.json in {out_dir}")

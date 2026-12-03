@@ -1477,7 +1477,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     #                    with the per-shot poses (also in metres).
     np.save(os.path.join(camparam_dir, "intrinsics.npy"), np.asarray(K, float))
     np.save(os.path.join(camparam_dir, "distortions.npy"), np.asarray(D, float).ravel())
-    with open(os.path.join(camparam_dir, "intrinsics_source.json"), "w") as f:
+    with open(os.path.join(camparam_dir, "intrinsics_source.json"), "w", encoding="utf-8") as f:
         json.dump(cfg.get("_intrinsics_source", {}), f, indent=2)
     cam2ee = np.asarray(T_c2g, float).copy()
     cam2ee[:3, 3] /= 1000.0
@@ -1725,11 +1725,11 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
                              "seconds": sec})
         _lap("return to the start pose")
         manifest = finalize_dataset(out_dir, manifest)
-        with open(os.path.join(out_dir, "manifest.json"), "w") as f:
+        with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
         _lap("dataset check + checksums")
         try:      # not an image / pose: not in SHA256SUMS, not read by vision
-            with open(os.path.join(out_dir, "acquisition_timing.json"), "w") as f:
+            with open(os.path.join(out_dir, "acquisition_timing.json"), "w", encoding="utf-8") as f:
                 json.dump({"start": cfg.get("_t_main0", t_start), "end": time.time(),
                            "subphases": tsub}, f, indent=2)
         except Exception as exc:
@@ -1759,7 +1759,7 @@ def _write_pose_txt(T_mm, path):
     vals = [x, y, z, rr_, pp, yy]
     if not all(math.isfinite(v) for v in vals):
         raise ValueError(f"non-finite pose: {vals}")
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(" ".join(f"{v:.6f}" for v in vals) + "\n")
 
 
@@ -1785,7 +1785,7 @@ def _save_image_pose_pair(img, img_path, T_flange_mm, pose_path):
 
 def _read_pose6(path):
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             v = [float(t) for t in f.read().split()]
     except (OSError, ValueError):
         return None
@@ -1863,7 +1863,7 @@ def finalize_dataset(out_dir, manifest):
         for p in (imgs[k], poses[k]):
             rel = os.path.relpath(p, out_dir).replace(os.sep, "/")
             lines.append(f"{_sha256(p)}  {rel}")
-    with open(os.path.join(out_dir, "SHA256SUMS"), "w", newline="\n") as f:
+    with open(os.path.join(out_dir, "SHA256SUMS"), "w", newline="\n", encoding="utf-8") as f:
         f.write("\n".join(lines) + ("\n" if lines else ""))
     print(f"[check] OK: {n_img} images == {n_pose} poses (indices 1:1); "
           f"checksum of {len(lines)} files in SHA256SUMS")

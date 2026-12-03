@@ -114,7 +114,7 @@ def load_gt_cameras(
             pose_files = sorted(pose_dir.glob("pose_*.txt"))
             if len(pose_files) == num_images:
                 poses6 = np.stack(
-                    [np.asarray(pf.read_text().strip().split(), dtype=np.float32) for pf in pose_files],
+                    [np.asarray(pf.read_text(encoding="utf-8").strip().split(), dtype=np.float32) for pf in pose_files],
                     axis=0,
                 )  # [V, 6]
                 dev = device if device is not None else torch.device("cpu")

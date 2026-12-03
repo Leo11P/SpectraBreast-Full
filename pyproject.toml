@@ -31,13 +31,14 @@ dependencies = [
 # vmbpy drives the Prosilica GC1020C (acquisition.camera.type: gc1020c) and also
 # needs Vimba X installed on the PC (GigE transport layer, README §1.7).
 acquisition = [
-    "pyrealsense2>=2.59.1.11053",
+    "pyrealsense2>=2.59.1.11053 ; sys_platform != 'darwin'",   # no macOS ARM wheel; only for type: realsense
     "vmbpy>=1.2 ; sys_platform == 'win32' or sys_platform == 'linux'",
     # macOS: the GC1020C through Aravis (no vmbpy/Vimba X build for Apple Silicon).
     # Needs `brew install aravis gobject-introspection pkg-config` first.
     "pygobject>=3.50,<3.52 ; sys_platform == 'darwin'",
     "python-fcl>=0.7.0.11",
     "trimesh>=4.0",
+    "scipy>=1.11",           # trimesh mesh graphs: scripts/paint_fr5_urdf.py (3D robot view)
 ]
 # Vision + registration on THIS machine: Mufasa / GPU servers, and the robot PC
 # only when mufasa.enabled is false. Model-independent: what a reconstruction

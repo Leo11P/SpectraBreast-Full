@@ -581,7 +581,7 @@ def _link_mtu(ip):
             out = subprocess.run(["ip", "route", "get", ip], capture_output=True, text=True,
                                  timeout=2).stdout
             iface = re.search(r"dev\s+(\S+)", out).group(1)
-            out = open(f"/sys/class/net/{iface}/mtu").read()
+            out = open(f"/sys/class/net/{iface}/mtu", encoding="utf-8").read()
             return int(out.strip())
         return int(re.search(r"mtu\s+(\d+)", out).group(1))
     except Exception:

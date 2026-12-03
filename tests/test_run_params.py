@@ -53,7 +53,7 @@ def test_schema_lists():
 
 
 def test_run_only_override_goes_as_set(cfg):
-    before = cfg.read_text()
+    before = cfg.read_text(encoding="utf-8")
 
     async def go():
         app = make_app()
@@ -78,7 +78,7 @@ def test_run_only_override_goes_as_set(cfg):
             await pilot.pause(0.3)
             assert "vision.mast3r.pipeline_variant" not in app.overrides
     asyncio.run(go())
-    assert cfg.read_text() == before                       # nothing written
+    assert cfg.read_text(encoding="utf-8") == before                       # nothing written
 
 
 def test_set_values_parse_back_like_the_cli():
@@ -110,13 +110,13 @@ def test_marker_size_is_saved_before_the_run(cfg):
             assert not any("marker_edge" in a for a in args)
             assert "vision.aruco.marker_edge_length_mm" not in app.overrides
     asyncio.run(go())
-    data = yaml.safe_load(cfg.read_text())
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
     assert data["vision"]["aruco"]["marker_edge_length_mm"] == 7.6
     assert data["vision"]["aruco"]["scale_from"] != "markers" or True   # run-only stays out
 
 
 def test_acquire_settings_need_a_save_and_cancel_runs_nothing(cfg):
-    before = cfg.read_text()
+    before = cfg.read_text(encoding="utf-8")
 
     async def go():
         app = make_app()
@@ -135,12 +135,12 @@ def test_acquire_settings_need_a_save_and_cancel_runs_nothing(cfg):
             await pilot.pause(0.3)
             assert not started
     asyncio.run(go())
-    assert cfg.read_text() == before
+    assert cfg.read_text(encoding="utf-8") == before
 
 
 def test_save_as_defaults_keeps_setup_edits(cfg):
     import yaml
-    cur = float(yaml.safe_load(cfg.read_text())["acquisition"]["robot"]["dwell_s"])
+    cur = float(yaml.safe_load(cfg.read_text(encoding="utf-8"))["acquisition"]["robot"]["dwell_s"])
     new = cur + 1.0                                     # differs from whatever is saved
 
     async def go():
@@ -164,6 +164,6 @@ def test_save_as_defaults_keeps_setup_edits(cfg):
             assert not app.overrides                        # now the saved value
             assert setup.changes() == {"acquisition.robot.dwell_s": new}   # not lost
     asyncio.run(go())
-    data = yaml.safe_load(cfg.read_text())
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
     assert data["vision"]["surface"]["max_resolution"] == 2048
     assert data["acquisition"]["robot"]["dwell_s"] == cur        # Setup edit not saved by it

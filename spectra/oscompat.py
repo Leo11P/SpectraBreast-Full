@@ -61,23 +61,40 @@ def group_kwargs() -> dict:
     return {"start_new_session": True}
 
 
-def signal_group(proc, how: str) -> None:
-    """how: 'int' (Ctrl-C), 'term' or 'kill', to the child's whole group."""
+def _has_console() -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except Exception:
+        return False
+
+
+def signal_group(proc, how: str) -> str:
+    """how: 'int' (Ctrl-C), 'term' or 'kill', to the child's whole group.
+    Returns what was done: 'int' / 'term' / 'kill', or '' (already gone).
+    Windows delivers CTRL_BREAK only through a console (Windows Terminal has
+    one): without it, 'int' falls back to killing the process tree."""
     if proc is None or getattr(proc, "returncode", None) is not None:
-        return
+        return ""
+    if hasattr(proc, "poll") and proc.poll() is not None:
+        return ""
     pid = proc.pid
     try:
         if WINDOWS:
-            if how == "int":
-                os.kill(pid, signal.CTRL_BREAK_EVENT)
-            else:                              # the whole tree, not only the child
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True, timeout=10)
-        else:
-            sig = {"int": signal.SIGINT, "term": signal.SIGTERM, "kill": signal.SIGKILL}[how]
-            os.killpg(pid, sig)
+            if how == "int" and _has_console():
+                try:
+                    os.kill(pid, signal.CTRL_BREAK_EVENT)
+                    return "int"
+                except OSError:
+                    pass
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=10)
+            return "kill"
+        sig = {"int": signal.SIGINT, "term": signal.SIGTERM, "kill": signal.SIGKILL}[how]
+        os.killpg(pid, sig)
+        return how
     except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
-        pass
+        return ""
 
 
 # ------------------------------------------------------------------- network

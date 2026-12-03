@@ -171,7 +171,7 @@ def test_setup_save_writes_only_the_change(tmp_path, monkeypatch):
     shutil.copy(config_io.CFG, cfg)
     monkeypatch.setattr(config_io, "CFG", cfg)
     monkeypatch.setattr(config_io, "BACKUP", tmp_path / ".backup")
-    before = cfg.read_text()
+    before = cfg.read_text(encoding="utf-8")
 
     async def go():
         app = make_app()
@@ -189,7 +189,7 @@ def test_setup_save_writes_only_the_change(tmp_path, monkeypatch):
             await pilot.pause(0.5)
             assert tab.changes() == {}
     run(go())
-    after = cfg.read_text()
+    after = cfg.read_text(encoding="utf-8")
     diff = [a for a, b in zip(before.split("\n"), after.split("\n")) if a != b]
     assert len(diff) == 1 and "sample_name" in diff[0]
     assert 'sample_name: "TUI_TEST_SAMPLE"' in after
@@ -267,7 +267,15 @@ def test_tests_range_selection():
     run(go())
 
 
-def test_hf_space_asks_before_uploading_and_cancel_sends_nothing():
+def test_hf_space_asks_before_uploading_and_cancel_sends_nothing(tmp_path, monkeypatch):
+    from spectra.vision import hf_space
+    imgs = []
+    for i in range(3):                     # the sample's images need not exist on this PC
+        f = tmp_path / f"img_{i}.png"
+        f.write_bytes(b"x" * 1000)
+        imgs.append(f)
+    monkeypatch.setattr(hf_space, "list_images", lambda d: imgs)
+
     async def go():
         app = make_app()
         async with app.run_test(size=SIZE) as pilot:

@@ -403,7 +403,7 @@ def run(sample_dir: Path, out_dir: Path, *, space: str = SPACE, conf_thres: floa
         log("not placed in the robot view: no robot poses to align the scene to")
     summary["outputs"] = {"glb": str(glb_out), "cameras": str(out_dir / "cameras.npz"),
                           "rrd": str(rrd)}
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     phase(log, "done", f"saved {out_dir}  (Rerun: {rrd.name})", out_dir=str(out_dir),
           points=summary["points"], cameras=len(images),
           **({"center_err_mm": summary["alignment"]["center_err_mm"]["median"],

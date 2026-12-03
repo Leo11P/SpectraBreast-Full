@@ -5072,8 +5072,10 @@ dependencies = [
 [package.optional-dependencies]
 acquisition = [
     { name = "pygobject", marker = "sys_platform == 'darwin'" },
-    { name = "pyrealsense2" },
+    { name = "pyrealsense2", marker = "sys_platform != 'darwin'" },
     { name = "python-fcl" },
+    { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "trimesh" },
     { name = "vmbpy", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
@@ -5149,7 +5151,7 @@ requires-dist = [
     { name = "pycolmap-cuda12", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'colmap'", specifier = "==4.2.1" },
     { name = "pydantic", specifier = ">=2.8" },
     { name = "pygobject", marker = "sys_platform == 'darwin' and extra == 'acquisition'", specifier = ">=3.50,<3.52" },
-    { name = "pyrealsense2", marker = "extra == 'acquisition'", specifier = ">=2.59.1.11053" },
+    { name = "pyrealsense2", marker = "sys_platform != 'darwin' and extra == 'acquisition'", specifier = ">=2.59.1.11053" },
     { name = "python-fcl", marker = "extra == 'acquisition'", specifier = ">=0.7.0.11" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rerun-sdk", specifier = ">=0.30" },
@@ -5159,6 +5161,7 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'mast3r'", specifier = ">=0.4" },
     { name = "safetensors", marker = "extra == 'pi3'", specifier = ">=0.4" },
     { name = "safetensors", marker = "extra == 'vggt-omega'", specifier = ">=0.4" },
+    { name = "scipy", marker = "extra == 'acquisition'", specifier = ">=1.11" },
     { name = "scipy", marker = "extra == 'processing'", specifier = ">=1.11" },
     { name = "textual", specifier = ">=0.80" },
     { name = "torch", marker = "extra == 'processing'", specifier = ">=2.2", index = "https://download.pytorch.org/whl/cu130" },
