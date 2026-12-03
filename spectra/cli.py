@@ -304,8 +304,8 @@ def _require_local_processing(stages: List[str], backend: Optional[str] = None) 
 def _camera_sdk(acquisition: Optional[dict]) -> tuple[str, str]:
     """(camera type, Python module it needs) of `acquisition.camera` (cameras.py)."""
     cameras, _ = _load_script("cameras")
-    kind = cameras.resolve_camera_cfg((acquisition or {}).get("camera"))["type"]
-    return kind, cameras.SDK_MODULE[kind]
+    cam_cfg = cameras.resolve_camera_cfg((acquisition or {}).get("camera"))
+    return cam_cfg["type"], cameras.sdk_module(cam_cfg)
 
 
 def _require_acquisition_packages(acquisition: Optional[dict]) -> None:
@@ -314,7 +314,8 @@ def _require_acquisition_packages(acquisition: Optional[dict]) -> None:
     if missing:
         print(f"[red]The acquisition with the {kind} camera needs {missing}.[/red] "
               "Install them on the robot PC:  uv sync --extra acquisition"
-              + ("  (+ Vimba X for the GigE camera, README §1.7)" if kind == "gc1020c" else ""))
+              + ("  (+ Vimba X for the GigE camera, README §1.7)" if sdk == "vmbpy" else "")
+              + ("  (macOS: brew install aravis; uv pip install 'pygobject<3.52')" if sdk == "gi" else ""))
         raise typer.Exit(code=1)
 
 
@@ -638,6 +639,55 @@ def _run_acquire(
         raise
 
 
+@app.command("space", rich_help_panel=_OTHER,
+             help="Quick look: VGGT-Omega on the public Hugging Face Space, shown in Rerun.")
+def space_cmd(
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c"),
+    sample: Optional[str] = typer.Option(None, "--sample", "-s",
+                                         help="Sample in DATA/input_vision/ (default: the YAML's)."),
+    space: str = typer.Option("facebook/vggt-omega", "--space",
+                              help="Hugging Face Space (owner/name), e.g. your private duplicate."),
+    conf: float = typer.Option(50.0, "--conf", help="Confidence percentile the Space drops (2-100)."),
+    max_points_k: float = typer.Option(1000.0, "--max-points-k", help="Point cap, thousands (500-10000)."),
+    max_views: int = typer.Option(0, "--max-views", help="Send at most N evenly spaced views (0 = all)."),
+    glb: Optional[Path] = typer.Option(None, "--glb", exists=True, dir_okay=False,
+                                       help="Skip the upload: use a GLB already downloaded."),
+    no_align: bool = typer.Option(False, "--no-align",
+                                  help="Keep the model frame (no Sim3 to the robot poses)."),
+    no_viewer: bool = typer.Option(False, "--no-viewer", help="Only write scene.rrd."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask before uploading."),
+) -> None:
+    """Uploads DATA/input_vision/<sample>/rgb to the Space, downloads its GLB,
+    recovers the cameras, aligns them to the robot poses and logs everything to
+    Rerun. Visual check only: no ArUco scale, no surface, no registration.
+    Output: RESULTS/<dd-mm-yyyy>/<sample>/vggt_omega-space/."""
+    from .orchestrator import today_folder
+    from .vision import hf_space
+
+    cfg = load_unified_config(config)
+    # a GLB inside a previous result folder: re-show it there (same sample, same folder)
+    prev = glb.resolve().parent if glb is not None and glb.resolve().parent.name == "vggt_omega-space" \
+        else None
+    name = sample or (prev.parent.name if prev is not None else cfg.sample_name)
+    sample_dir = Path(cfg.data_root) / "input_vision" / name
+    if not (sample_dir / "rgb").is_dir():
+        _fail(f"{sample_dir / 'rgb'} not found.", "spectra acquire  (or --sample <name>)")
+    out_dir = prev or (Path(cfg.results_root) / (cfg.results_date or today_folder()) / name
+                       / "vggt_omega-space")
+    if glb is None and not yes:
+        n = sum(1 for p in (sample_dir / "rgb").iterdir() if p.suffix.lower() in hf_space.IMAGE_EXT)
+        print(f"[yellow]{n} images of {escape(name)} will be uploaded to the PUBLIC Space "
+              f"{escape(space)}[/yellow] (stored on its disk, not deleted).")
+        if not typer.confirm("Upload?"):
+            raise typer.Exit(code=1)
+    try:
+        hf_space.run(sample_dir, out_dir, space=space, conf_thres=conf, max_points_k=max_points_k,
+                     max_views=max_views, align=not no_align, live=not no_viewer, glb=glb,
+                     token=os.environ.get("HF_TOKEN"), log=lambda m: print(escape(str(m))))
+    except Exception as exc:
+        _fail(f"Space reconstruction failed: {type(exc).__name__}: {exc}")
+
+
 # =============================================================================
 # detect / viewer / calibrate — kept as-is from Vision
 # =============================================================================
@@ -903,6 +953,71 @@ def validate_cmd(
 # =============================================================================
 
 #: (label, arguments of `spectra`, uses the sample of the YAML)
+@app.command("hwcheck", rich_help_panel=_OTHER,
+             help="Check network, robot and camera of the cell (read-only).")
+def hwcheck_cmd(
+    jog: bool = typer.Option(False, "--jog", help="Also rotate joint 6 by +2 deg and back at 5%."),
+) -> None:
+    from . import hw
+    rc = hw.main([])
+    if jog and rc == 0 and typer.confirm("Robot will move J6 +2 deg and back. Arm clear?"):
+        rc = hw.main(["jog"])
+    raise typer.Exit(code=rc)
+
+
+@app.command("show-results", rich_help_panel=_OTHER,
+             help="Open the saved Rerun recordings (.rrd) of a sample in the cell viewer.")
+def show_results_cmd(
+    sample: Optional[str] = typer.Option(None, "--sample", help="Default: sample_name of the YAML."),
+    date: Optional[str] = typer.Option(None, "--date", help="dd-mm-yyyy; default: the newest run."),
+    list_only: bool = typer.Option(False, "--list", help="Only list what would be opened."),
+    config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", show_default=_CONFIG_SHOWN),
+) -> None:
+    from .results import find_rrds
+    raw = _read_yaml(config)
+    sample = sample or str(raw.get("sample_name") or "")
+    root = Path(str(raw.get("results_root") or "RESULTS"))
+    if not root.is_absolute():
+        root = Path(config).resolve().parent.parent / root
+    found = find_rrds(root, sample, date)
+    if not found:
+        _fail(f"No .rrd recording of sample {sample!r} under {root}"
+              + (f"/{date}" if date else "") + ".",
+              "uv run spectra vision   (with vision.rerun.enabled: true)")
+    for p in found:
+        print(f"  {escape(str(p))}")
+    if list_only:
+        return
+    from .acquisition import rerun_hub
+    sent = rerun_hub.open_rrd(found)
+    print(f"[green]{len(sent)} recording(s) sent to the Rerun viewer[/green] "
+          "(pick them in the viewer's recording list, left panel).")
+
+
+@app.command("selftest", rich_help_panel=_OTHER,
+             help="Self-tests of the cell: offline, connectivity, camera, robot, viz, pipelines.")
+def selftest_cmd(
+    tests: Optional[List[str]] = typer.Argument(None, help="Test ids (default: the --group)."),
+    group: Optional[str] = typer.Option(None, "--group", "-g",
+                                        help="offline|connectivity|camera|robot|motion|viz|pipeline|safe|all"),
+    list_tests: bool = typer.Option(False, "--list", help="List the tests and exit."),
+    as_json: bool = typer.Option(False, "--json", help="__TEST__ lines for the TUI."),
+    yes: bool = typer.Option(False, "--yes", help="Allow the tests that MOVE the robot."),
+) -> None:
+    from . import selftest
+    raise typer.Exit(code=selftest.main(tests or [], group=group, list_only=list_tests,
+                                        as_json=as_json, allow_motion=yes))
+
+
+@app.command("tui", rich_help_panel=_MAIN, help="Terminal UI: hardware status + pipeline.")
+def tui_cmd() -> None:
+    try:
+        from .tui import main as tui_main
+    except ImportError as exc:
+        _fail(f"The TUI needs textual ({exc}).", "uv sync")
+    tui_main()
+
+
 _MENU = (
     ("Camera calibration (whole procedure)", ["calibrate"], False),
     ("Acquisition (the robot moves)", ["acquire"], True),
@@ -914,6 +1029,8 @@ _MENU = (
     ("Validation of the sample", ["validate"], True),
     ("Validation summary of every sample", ["validate", "summary"], False),
     ("Full pipeline: specify on config.yaml, now is {stages}", ["full"], True),
+    ("Quick look: VGGT-Omega on the public Hugging Face Space (uploads the images)",
+     ["space"], True),
 )
 
 

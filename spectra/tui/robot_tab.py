@@ -1,0 +1,460 @@
+"""Tab 2 · Robot — live status, power / mode, global speed, jog, saved poses.
+
+Everything goes through the robot agent (one persistent connection, see
+spectra/hw.py `agent`): no reconnect per click, and the status is live.
+Motion is refused while a pipeline command runs (it owns the arm); STOP
+always works.
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from textual import on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import Button, Input, Label, OptionList, Select, Static
+from textual.widgets.option_list import Option
+
+from .theme import ACC, ERR, MUTED, OK, WARN
+from .widgets import card
+
+REPO = Path(__file__).resolve().parents[2]
+POSES = REPO / "DATA" / "poses.json"
+IK_STEPS = [(0.5, 0.2), (1, 0.5), (2, 1), (5, 2), (10, 5), (20, 10)]     # (mm, deg)
+IK_FRAMES = ("camera", "tool", "base")
+# action -> (axis, sign) per frame. camera/tool: x right, y down, z forward
+# (OpenCV); base: x forward, y left, z up (robot base).
+IK_MAP = {
+    "up":      {"cam": ("y", "-"),  "base": ("z", "+")},
+    "down":    {"cam": ("y", "+"),  "base": ("z", "-")},
+    "left":    {"cam": ("x", "-"),  "base": ("y", "+")},
+    "right":   {"cam": ("x", "+"),  "base": ("y", "-")},
+    "forward": {"cam": ("z", "+"),  "base": ("x", "+")},
+    "back":    {"cam": ("z", "-"),  "base": ("x", "-")},
+    "roll-":   {"cam": ("rz", "-"), "base": ("rx", "-")},
+    "roll+":   {"cam": ("rz", "+"), "base": ("rx", "+")},
+    "pitch+":  {"cam": ("rx", "+"), "base": ("ry", "+")},
+    "pitch-":  {"cam": ("rx", "-"), "base": ("ry", "-")},
+    "yaw-":    {"cam": ("ry", "-"), "base": ("rz", "+")},
+    "yaw+":    {"cam": ("ry", "+"), "base": ("rz", "-")},
+}
+PAD = [
+    [("up", "↑ up"), ("down", "↓ down"), ("left", "← left"), ("right", "→ right")],
+    [("forward", "W forward"), ("back", "S back"), ("roll-", "A roll −"), ("roll+", "D roll +")],
+    [("pitch+", "I pitch ↑"), ("pitch-", "K pitch ↓"), ("yaw-", "J yaw ←"), ("yaw+", "L yaw →")],
+]
+JOG_MAX = {"joint": 10.0, "base": 20.0, "tool": 20.0}
+
+
+def load_poses() -> dict:
+    try:
+        return json.loads(POSES.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_poses(p: dict) -> None:
+    """Atomic: a crash mid-write never loses the saved poses (kept across launches)."""
+    POSES.parent.mkdir(parents=True, exist_ok=True)
+    tmp = POSES.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(p, indent=2))
+    tmp.replace(POSES)
+
+
+def clean_name(name: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name.strip())[:30]
+
+
+class JogPad(Vertical, can_focus=True):
+    """Cartesian steps of the camera / flange, planned + collision-checked by
+    the agent before every MoveL. Keys work while this pad has the focus
+    (the amber banner says so)."""
+
+    BINDINGS = [
+        Binding("up", "ik('up')", "Up", show=False), Binding("down", "ik('down')", "Down", show=False),
+        Binding("left", "ik('left')", "Left", show=False),
+        Binding("right", "ik('right')", "Right", show=False),
+        Binding("w", "ik('forward')", "Fwd"), Binding("s", "ik('back')", "Back"),
+        Binding("a", "ik('roll-')", "Roll−", show=False), Binding("d", "ik('roll+')", "Roll+", show=False),
+        Binding("i", "ik('pitch+')", "Pitch↑", show=False), Binding("k", "ik('pitch-')", "Pitch↓", show=False),
+        Binding("j", "ik('yaw-')", "Yaw←", show=False), Binding("l", "ik('yaw+')", "Yaw→", show=False),
+        Binding("t", "frame", "Frame"), Binding("left_square_bracket", "step(-1)", "Step−"),
+        Binding("right_square_bracket", "step(1)", "Step+"), Binding("comma", "vel(-5)", "Speed−"),
+        Binding("full_stop", "vel(5)", "Speed+"), Binding("space", "stop", "STOP", priority=True),
+    ]
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.frame, self.step_i, self.vel = "camera", 3, 10
+        self.pending = False
+        self.last, self.last_ok = "", True
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="jogbanner")
+        yield Static("", id="joginfo")
+        for row in PAD:
+            with Horizontal(classes="padrow"):
+                for action, label in row:
+                    yield Button(label, name=action, compact=True, classes="motion")
+        with Horizontal(classes="padrow"):
+            yield Button("■ STOP  space", id="pad-stop", variant="error", compact=True)
+            yield Button("frame  t", id="pad-frame", variant="primary", compact=True)
+            yield Button("step −  [", id="pad-stepm", compact=True)
+            yield Button("step +  ]", id="pad-stepp", compact=True)
+        yield Static(f"[{MUTED}]↑↓←→ move · W S forward/back · A D roll · I K pitch · J L yaw · "
+                     "T frame · [ ] step · , . speed · space STOP[/]", classes="hint")
+
+    def on_mount(self) -> None:
+        self.refresh_info()
+
+    def on_focus(self) -> None:
+        self.refresh_info()
+
+    def on_blur(self) -> None:
+        self.refresh_info()
+
+    def on_descendant_focus(self) -> None:
+        self.refresh_info()
+
+    def on_descendant_blur(self) -> None:
+        self.call_after_refresh(self.refresh_info)
+
+    def refresh_info(self) -> None:
+        active = self.has_focus or self.has_focus_within
+        b = self.query_one("#jogbanner", Static)
+        b.set_class(active, "active")
+        b.update("⌨ JOG KEYS ACTIVE — every key press moves the arm · space = STOP" if active
+                 else "click here (or Tab into the pad) to jog with the keyboard")
+        mm, deg = IK_STEPS[self.step_i]
+        axes = ("x right · y down · z optical axis" if self.frame == "camera" else
+                "flange axes (tool 0)" if self.frame == "tool" else
+                "up/down Z · left/right Y · fwd/back X")
+        state = (f"[{WARN}]● moving…[/]" if self.pending else "")
+        last = f"[{OK if self.last_ok else ERR}]{self.last}[/]" if self.last else ""
+        self.query_one("#joginfo", Static).update(
+            f"frame [b reverse] {self.frame} [/] [{MUTED}]{axes}[/]\n"
+            f"step [b]{mm:g} mm / {deg:g}°[/]   speed [b]{self.vel} %[/]   {state}\n{last}")
+
+    async def action_ik(self, action: str) -> None:
+        if self.pending:                     # key repeat while moving: dropped
+            return
+        axis, sign = IK_MAP[action]["base" if self.frame == "base" else "cam"]
+        mm, deg = IK_STEPS[self.step_i]
+        step = mm if axis in ("x", "y", "z") else deg
+        self.pending = True
+        self.refresh_info()
+        try:
+            r = await self.app.robot_request(f"move {self.frame} {axis} {sign} {step:g} {self.vel}",
+                                             motion=True, timeout=30)
+        finally:
+            self.pending = False
+        if r is not None and not r.get("busy"):
+            self.last, self.last_ok = r.get("msg", ""), bool(r.get("ok"))
+        self.refresh_info()
+
+    def action_frame(self) -> None:
+        self.frame = IK_FRAMES[(IK_FRAMES.index(self.frame) + 1) % len(IK_FRAMES)]
+        self.refresh_info()
+
+    def action_step(self, d: int) -> None:
+        self.step_i = max(0, min(len(IK_STEPS) - 1, self.step_i + d))
+        self.refresh_info()
+
+    def action_vel(self, d: int) -> None:
+        self.vel = max(5, min(30, self.vel + d))
+        self.refresh_info()
+
+    def action_stop(self) -> None:
+        self.app.robot_stop()
+
+    @on(Button.Pressed)
+    async def _btn(self, ev: Button.Pressed) -> None:
+        ev.stop()
+        bid = ev.button.id or ""
+        if bid == "pad-stop":
+            self.action_stop()
+        elif bid == "pad-frame":
+            self.action_frame()
+        elif bid == "pad-stepm":
+            self.action_step(-1)
+        elif bid == "pad-stepp":
+            self.action_step(1)
+        elif ev.button.name in IK_MAP:
+            await self.action_ik(ev.button.name)
+        self.focus()
+
+
+class RobotTab(Horizontal):
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="robot-left"):
+            yield card(Static("", id="rstatus"), "Robot status", "live · robot agent")
+            with card(Vertical(), "Power & mode"):
+                with Horizontal(classes="row"):
+                    yield Button("Enable", id="r-enable", variant="success", compact=True)
+                    yield Button("Disable", id="r-disable", compact=True)
+                    yield Button("Auto", id="r-auto", compact=True)
+                    yield Button("Manual", id="r-manual", compact=True)
+                    yield Button("Reset errors", id="r-reset", variant="warning", compact=True)
+                with Horizontal(classes="row"):
+                    yield Button("Drag ON", id="r-drag-on", variant="warning", compact=True,
+                                 classes="motion")
+                    yield Button("Drag OFF", id="r-drag-off", compact=True)
+                    yield Label(f"[{MUTED}]drag = manual + enabled, arm free by hand[/]")
+            with card(Vertical(), "Global speed", "override of every motion"):
+                with Horizontal(classes="row"):
+                    yield Button("−5", id="spd-m5", compact=True)
+                    yield Static("–", id="speedval")
+                    yield Button("+5", id="spd-p5", compact=True)
+                    yield Input("", placeholder="1-100 ⏎", id="spd-in", compact=True,
+                                restrict=r"[0-9]*", max_length=3)
+                with Horizontal(classes="row"):
+                    yield Label(f"[{MUTED}]presets[/]")
+                    for v in (5, 10, 25, 50, 100):
+                        yield Button(f"{v}%", id=f"spd-{v}", compact=True)
+            with card(Vertical(), "Joint jog", "one step at 10 %, then stops"):
+                with Horizontal(classes="row"):
+                    yield Select([("joint", "joint"), ("base", "base"), ("tool", "tool")],
+                                 value="joint", allow_blank=False, id="jframe", compact=True)
+                    yield Select([(f"axis {i}", i) for i in range(1, 7)], value=6,
+                                 allow_blank=False, id="jaxis", compact=True)
+                    yield Input("2", id="jstep", compact=True, restrict=r"[0-9.]*",
+                                tooltip="deg (joint, ≤10) or mm (base/tool, ≤20)")
+                    yield Button(" − ", id="jog-minus", compact=True, classes="motion")
+                    yield Button(" + ", id="jog-plus", compact=True, classes="motion")
+            with card(Vertical(), "Saved poses", "DATA/poses.json"):
+                yield OptionList(id="poses")
+                with Horizontal(classes="row"):
+                    yield Input("", placeholder="name", id="pose-name", compact=True)
+                    yield Button("Save here", id="pose-save", compact=True)
+                    yield Button("Go to", id="pose-go", variant="warning",
+                                 tooltip="plans a MoveJ at 10 %, collision-checked, then asks",
+                                 compact=True, classes="motion")
+                    yield Button("Rename", id="pose-ren", compact=True,
+                                 tooltip="gives the highlighted pose the name typed on the left")
+                    yield Button("Delete", id="pose-del", compact=True)
+        with VerticalScroll(id="robot-right"):
+            yield card(JogPad(id="jogpad"), "Cartesian jog (IK)",
+                       "planned + collision-checked before moving")
+
+    def on_mount(self) -> None:
+        self.refresh_poses()
+        self.show_status({"connected": False, "msg": "waiting for the robot agent…"})
+
+    # ----------------------------------------------------------- status
+    def show_status(self, r: dict) -> None:
+        w = self.query_one("#rstatus", Static)
+        if not r.get("connected"):
+            w.update(f"[{ERR}]● not connected[/]  [b]{r.get('ip', '')}[/b]\n"
+                     f"[{MUTED}]{r.get('msg', '')}[/]\n"
+                     f"[{MUTED}]the agent retries every 3 s — nothing to do here once the "
+                     "robot is on and the network is up[/]")
+            self.query_one("#speedval", Static).update("–")
+            return
+        err = r.get("error") or [0, 0]
+        alarms = [a for a in (f"[b {ERR}]E-STOP[/]" if r.get("estop") else "",
+                              f"[b {ERR}]COLLISION[/]" if r.get("collision") else "",
+                              f"[b {ERR}]error {err[0]}/{err[1]}[/]" if any(err) else "") if a]
+        sp = r.get("speed")
+        l1 = "   ".join([
+            f"[b {OK}]● ENABLED[/]" if r.get("enabled") else f"[b {WARN}]○ DISABLED[/]",
+            f"mode [b]{str(r.get('mode', '?')).upper()}[/b]",
+            f"state [b]{r.get('state', '?')}[/b]",
+            f"[b {WARN}]DRAG ON[/]" if r.get("drag") else f"[{MUTED}]drag off[/]",
+            f"speed [b]{sp:g} %[/b]" if isinstance(sp, (int, float)) else "",
+        ])
+        l2 = ("   ".join(alarms) if alarms else f"[{OK}]no alarms[/]") + \
+            f"   [{MUTED}]tool {r.get('tool')} · wobj {r.get('wobj')} · safety {r.get('safety')}" \
+            f" · rtt {r.get('rtt_ms', '?')} ms[/]"
+        j = r.get("joints") or []
+        t = r.get("tcp") or []
+        l3 = f"[{MUTED}]J  °  [/]" + " ".join(f"{v:8.2f}" for v in j)
+        l4 = f"[{MUTED}]TCP   [/]" + " ".join(f"{v:8.1f}" for v in t[:3]) + "  mm  " + \
+            " ".join(f"{v:7.1f}" for v in t[3:6]) + " °"
+        w.update("\n".join((l1, l2, l3, l4)))
+        self.query_one("#speedval", Static).update(
+            f"{sp:g} %" if isinstance(sp, (int, float)) else "?")
+
+    def set_blocked(self, reason: str) -> None:
+        """Greys out what needs a connected robot (motion also while a command
+        owns the arm). STOP is never disabled."""
+        if getattr(self, "_blocked", None) == reason:
+            return
+        self._blocked = reason
+        for b in self.query(Button):
+            bid = b.id or ""
+            if bid.startswith(("r-", "spd-", "jog-", "pose-go")) or b.has_class("motion"):
+                b.disabled = bool(reason)
+                b.tooltip = reason or None
+        for b in self.query_one(JogPad).query(Button):
+            if b.has_class("motion"):
+                b.disabled = bool(reason)
+
+    # ------------------------------------------------------------ poses
+    def refresh_poses(self, select: str | None = None) -> None:
+        ol = self.query_one("#poses", OptionList)
+        ol.clear_options()
+        poses = load_poses()
+        for name, p in poses.items():
+            j = p.get("joints") or []
+            ol.add_option(Option(f"{name:18s} [{MUTED}]" + " ".join(f"{v:.0f}" for v in j)
+                                 + f"  · {p.get('saved', '')}[/]", id=name))
+        if not poses:
+            ol.add_option(Option(f"[{MUTED}]no saved pose yet: jog the arm, type a name, "
+                                 "Save here[/]", id="", disabled=True))
+        elif select in poses:
+            ol.highlighted = ol.get_option_index(select)
+
+    # ---------------------------------------------------------- buttons
+    @on(Button.Pressed)
+    def _btn(self, ev: Button.Pressed) -> None:
+        bid = ev.button.id or ""
+        app = self.app
+        if bid.startswith("r-"):
+            ev.stop()
+            action = bid[2:]
+            if action == "drag-on":
+                app.confirm("Drag teach: the arm is switched to MANUAL, enabled and made free "
+                            "to move by hand.\nHold the arm. Continue?",
+                            lambda: app.robot_cmd("drag-on", motion=True), yes="Drag ON")
+            elif action == "disable":
+                app.robot_cmd("disable", motion=False)
+            else:
+                app.robot_cmd(action, motion=action in ("enable",))
+        elif bid.startswith("spd-"):
+            ev.stop()
+            cur = (app.robot.status or {}).get("speed")
+            if bid in ("spd-m5", "spd-p5"):
+                if not isinstance(cur, (int, float)):
+                    app.notify("Speed unknown: robot not connected.", severity="warning")
+                    return
+                v = int(cur) + (5 if bid == "spd-p5" else -5)
+            else:
+                v = int(bid[4:])
+            self.set_speed(v)
+        elif bid in ("jog-minus", "jog-plus"):
+            ev.stop()
+            self._jog("+" if bid == "jog-plus" else "-")
+        elif bid == "pose-save":
+            ev.stop()
+            self._save_pose()
+        elif bid == "pose-go":
+            ev.stop()
+            self._go_pose()
+        elif bid == "pose-ren":
+            ev.stop()
+            self._rename_pose()
+        elif bid == "pose-del":
+            ev.stop()
+            name = self._highlighted_pose()
+            if not name:
+                return
+
+            def delete():
+                poses = load_poses()
+                if poses.pop(name, None) is not None:
+                    save_poses(poses)
+                    self.refresh_poses()
+                    self.app.notify(f"pose {name} deleted")
+            self.app.confirm(f"Delete the saved pose [b]{name}[/b]?", delete, yes="Delete")
+
+    def set_speed(self, v: int) -> None:
+        v = max(1, min(100, int(v)))
+        if v > 30:
+            self.app.confirm(f"Global speed {v} %: every following motion (acquisition included) "
+                             "runs this fast. Sure?", lambda: self.app.robot_cmd(f"speed {v}"),
+                             yes=f"Set {v} %")
+        else:
+            self.app.robot_cmd(f"speed {v}")
+
+    @on(Input.Submitted, "#spd-in")
+    def _spd(self, ev: Input.Submitted) -> None:
+        try:
+            self.set_speed(int(ev.value))
+        except ValueError:
+            self.app.notify("Speed: a number 1-100.", severity="error")
+        ev.input.value = ""
+
+    def _jog(self, direction: str) -> None:
+        frame = str(self.query_one("#jframe", Select).value)
+        axis = str(self.query_one("#jaxis", Select).value)
+        try:
+            step = float(self.query_one("#jstep", Input).value)
+        except ValueError:
+            self.app.notify("Jog step must be a number.", severity="error")
+            return
+        if not 0 < step <= JOG_MAX[frame]:
+            self.app.notify(f"Jog step must be in (0, {JOG_MAX[frame]:g}] for {frame}.",
+                            severity="error")
+            return
+        self.app.robot_cmd(f"jog {frame} {axis} {direction} {step:g} 10", motion=True)
+
+    def _highlighted_pose(self) -> str:
+        ol = self.query_one("#poses", OptionList)
+        if ol.highlighted is None:
+            self.app.notify("Choose a saved pose first.")
+            return ""
+        return ol.get_option_at_index(ol.highlighted).id or ""
+
+    @on(OptionList.OptionHighlighted, "#poses")
+    def _pose_highlighted(self, ev: OptionList.OptionHighlighted) -> None:
+        if ev.option.id:                     # its name is ready to edit for Rename
+            self.query_one("#pose-name", Input).value = ev.option.id
+
+    def _rename_pose(self) -> None:
+        old = self._highlighted_pose()
+        new = clean_name(self.query_one("#pose-name", Input).value)
+        if not old:
+            return
+        if not new or new == old:
+            self.app.notify("Type the new name on the left, then Rename.")
+            return
+        poses = load_poses()
+        if new in poses:
+            self.app.notify(f"a pose called {new} already exists", severity="warning")
+            return
+        # keep the order of the list
+        poses = {(new if k == old else k): v for k, v in poses.items()}
+        save_poses(poses)
+        self.refresh_poses(select=new)
+        self.app.notify(f"pose {old} renamed {new}")
+
+    def _save_pose(self) -> None:
+        st = self.app.robot.status or {}
+        if not st.get("connected") or not st.get("joints"):
+            self.app.notify("Robot not connected: no pose to save.", severity="warning")
+            return
+        name = clean_name(self.query_one("#pose-name", Input).value) or \
+            time.strftime("pose_%H%M%S")
+        entry = {"joints": st["joints"], "tcp": st.get("tcp"),
+                 "saved": time.strftime("%Y-%m-%d %H:%M")}
+
+        def write():
+            poses = load_poses()
+            poses[name] = entry
+            save_poses(poses)
+            self.refresh_poses(select=name)
+            self.app.notify(f"pose {name} saved")
+        if name in load_poses():
+            self.app.confirm(f"Replace the saved pose [b]{name}[/b] with the current one?",
+                             write, yes="Replace")
+        else:
+            write()
+
+    def _go_pose(self) -> None:
+        name = self._highlighted_pose()
+        p = load_poses().get(name)
+        if not p:
+            return
+        q = " ".join(f"{v:.3f}" for v in p["joints"])
+
+        async def go():
+            plan = await self.app.robot_request(f"planj {q} 10", motion=True)
+            if plan is None or not plan.get("ok"):
+                return
+            self.app.confirm(f"MoveJ to [b]{name}[/b] at 10 %: {plan.get('msg')}.\nArea clear?",
+                             lambda: self.app.robot_cmd(f"movej {q} 10", motion=True, timeout=120),
+                             yes="Move")
+        self.app.run_worker(go(), group="robot")

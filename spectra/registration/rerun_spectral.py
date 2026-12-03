@@ -39,7 +39,7 @@ from typing import Optional
 
 import numpy as np
 
-APPLICATION_ID = "spectra_spectral"
+APPLICATION_ID = "SpectraBreast · registration"
 TIMELINE_NM = "wavelength_nm"
 TIMELINE_BAND = "band"
 
@@ -277,6 +277,7 @@ def write_spectral_rerun(
 
     rrd_path = output_dir / rrd_basename
     rec = rr.RecordingStream(APPLICATION_ID, recording_id=f"{sample_name}_spectral")
+    rec.send_recording_name(f"Registration · {sample_name} · HSI on the mesh")
     rec.save(rrd_path, default_blueprint=blueprint)
     radius = rr.Radius.ui_points(float(point_radius_px))
 

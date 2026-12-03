@@ -525,7 +525,8 @@ class MufasaConfig(BaseModel):
     #: ("dir/glob"); everything else stays on Mufasa. validation/timing/* always.
     pull_patterns: List[str] = Field(default_factory=lambda: [
         "registration/*.xlsx", "registration/*.rrd", "registration/*.rbl",
-        "validation/vision/*", "validation/registration/*", "validation/timing/*"])
+        "validation/vision/*", "validation/registration/*", "validation/timing/*",
+        "vision/rerun/*.rrd"])
 
     @model_validator(mode="after")
     def _required_when_enabled(self) -> "MufasaConfig":
