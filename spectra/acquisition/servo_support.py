@@ -6,7 +6,7 @@ import threading
 import time
 import numpy as np
 
-
+# modificato a 16ms!!!!!!!!!!!!!!!
 def interaction_matrix(x, y, depth_mm):
     """L del punto normalizzato: twist [mm, mm, mm, rad, rad, rad].
 
@@ -131,7 +131,7 @@ class Quintic:
 
 class NominalPath:
     """Interpola i nodi densi senza fermarsi ai nodi interni; v=a=0 alle foto."""
-    def __init__(self, joints, positions, period=.008, camera_speed=5., velocity=3., acceleration=10., jerk=100.):
+    def __init__(self, joints, positions, period=.016, camera_speed=5., velocity=3., acceleration=10., jerk=100.):
         q=np.asarray(joints,float); p=np.asarray(positions,float)
         if q.ndim!=2 or q.shape[1]!=6 or len(q)<2 or p.shape!=(len(q),3):
             raise ValueError('Nodi percorso non validi')
@@ -193,8 +193,8 @@ class PacketBuffer:
             raise StreamFault('Buffer servo esaurito: niente invii in ritardo o recuperi a raffica')
 
 
-def send_packets(rpc, buffer, health, stop, period=.008, lateness=.004,
-                 clock=time.monotonic, wait=None, on_sent=None, records=None):
+def send_packets(rpc, buffer, health, stop, period=.016, lateness=.004,
+                 clock=time.perf_counter, wait=None, on_sent=None, records=None):
     """Solo ServoJ e controlli rapidi; nessuna IK/FK/immagine in questo ciclo.
 
     Il chiamante gestisce ServoMoveStart/End e StopMotion anche per risposte perse.
@@ -203,39 +203,110 @@ def send_packets(rpc, buffer, health, stop, period=.008, lateness=.004,
     if not (0.001 <= period <= .016 and 0<lateness<period):
         raise ValueError('Periodo o tolleranza temporale non validi')
     if wait is None:
-        wait=lambda seconds:stop.wait(seconds)
+        def wait(seconds):
+            end = clock() + max(0.0, seconds)
+
+            while not stop.is_set():
+                remaining = end - clock()
+
+                if remaining <= 0:
+                    return
+
+                # Attese brevi, controllando anche la richiesta di arresto.
+                time.sleep(min(remaining, 0.002))
     deadline=clock(); expected=0
     records=[] if records is None else records
     while True:
         if stop.is_set():
             raise StreamFault('Interruzione richiesta')
+        loop_started = clock()
+
         health()
-        packet=buffer.take_now()
+        health_finished = clock()
+
+        try:
+            packet = buffer.take_now()
+        except StreamFault as exc:
+            # Il prelievo anticipato non dimostra un underflow alla scadenza.
+            # Solo se il buffer e vuoto (non se il produttore e in errore),
+            # aspetta fino all'istante previsto e riprova UNA volta.
+            if buffer.fault:
+                raise
+            until_deadline = deadline - clock()
+            if until_deadline > 0:
+                wait(until_deadline)
+                if stop.is_set():
+                    raise StreamFault('Interruzione richiesta')
+                health()
+                try:
+                    packet = buffer.take_now()
+                except StreamFault as retry_exc:
+                    raise StreamFault(
+                        f'{retry_exc}; pacchetto richiesto={expected}; '
+                        f'invii completati={len(records)}'
+                    ) from retry_exc
+            else:
+                raise StreamFault(
+                    f'{exc}; pacchetto richiesto={expected}; '
+                    f'invii completati={len(records)}'
+                ) from exc
+        packet_taken = clock()
         if packet.index!=expected:
             raise StreamFault('Sequenza pacchetti non consecutiva')
-        remaining=deadline-clock()
-        if remaining>0:
+        remaining = deadline - clock()
+
+        wait_started = clock()
+        if remaining > 0:
             wait(remaining)
-        now=clock()
+        now = clock()
+
+        # Quanto l'attesa ha superato il tempo richiesto.
+        wait_extra = (
+            max(0.0, now - wait_started - remaining)
+            if remaining > 0 else 0.0
+        )
         if stop.is_set():
             raise StreamFault('Interruzione richiesta')
-        if now-deadline>lateness:
-            raise StreamFault('Scadenza ServoJ mancata')
-        if now>packet.valid_until:
+        if now - deadline > lateness:
+            previous_rpc = (
+                f"{records[-1]['rpc_s'] * 1000:.2f} ms"
+                if records else "nessun invio precedente"
+            )
+
+            raise StreamFault(
+                f"Scadenza ServoJ mancata al pacchetto {expected}; "
+                f"ritardo={(now-deadline)*1000:.2f} ms; "
+                f"controlli={(health_finished-loop_started)*1000:.2f} ms; "
+                f"lettura coda={(packet_taken-health_finished)*1000:.2f} ms; "
+                f"ritardo risveglio={wait_extra*1000:.2f} ms; "
+                f"RPC precedente={previous_rpc}"
+            )
+        if time.monotonic() > packet.valid_until:
             raise StreamFault('Pacchetto basato su misura visiva scaduta')
         # Ricontrollo immediatamente prima dell'invio, dopo l'attesa.
         health()
         began=clock()
         if began-deadline>lateness:
             raise StreamFault('Scadenza mancata durante i controlli')
-        if began>packet.valid_until:
+        if time.monotonic() > packet.valid_until:
             raise StreamFault('Pacchetto scaduto durante i controlli')
         result=rpc.ServoJ(list(packet.joints),[0.,0.,0.,0.],cmdT=period)
         finished=clock()
         if result!=0:
             raise StreamFault(f'ServoJ: codice {result}')
         if finished-began>period:
-            raise StreamFault('RPC ServoJ piu lenta del periodo')
+            # La chiamata e gia terminata: registra anche l'invio che causa
+            # l'interruzione, prima di sollevare l'errore. Non viene ritentato.
+            records.append({'index':expected,
+                            'lateness_s':began-deadline,
+                            'rpc_s':finished-began,
+                            'failed':True,
+                            'reason':'rpc_over_period'})
+            raise StreamFault(
+                f'RPC ServoJ piu lenta del periodo al pacchetto {expected}: '
+                f'durata={(finished-began)*1000:.3f} ms; '
+                f'periodo={period*1000:.3f} ms'
+            )
         if on_sent:
             on_sent(packet,finished)
         records.append({'index':expected,'lateness_s':began-deadline,'rpc_s':finished-began})
