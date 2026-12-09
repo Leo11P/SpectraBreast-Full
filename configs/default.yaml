@@ -102,7 +102,7 @@ mufasa:
   host: "10.79.23.96"                # Mufasa login server
   port: 22
   user: "lpassoni"
-  ssh_key_path: 'C:\Users\leolu\.ssh\id_spectra_mufasa'   # null = ask for the password
+  ssh_key_path: '~/.ssh/id_spectra_mufasa'   # per PC: ~ = your home (C:\Users\<you> on Windows); null = ask for the password
   repo_dir: "/home/lpassoni/SpectraBreast-Full"    # cloned + Setup_env.sh done
   # dir with sbatch/squeue/sacct (non-interactive SSH does not load it): `which sbatch`
   slurm_bin_dirs: ["/opt/shared/sw/amd/gcc-13.3.0/slurm-25.05.4/bin"]
@@ -125,6 +125,7 @@ mufasa:
     - "validation/registration/*"    # phase 2: metrics, overlay + the registration Excel reports
     - "validation/timing/*"          # timing of the whole run (always downloaded)
     - "vision/*"
+    - "vision/rerun/*.rrd"           # vision recording: "Open results in Rerun" in the TUI
 
 
 
@@ -153,8 +154,8 @@ acquisition:
     ip: "192.168.58.2"
     tool: 0            # 0 = flangia nuda (la hand-eye e' riferita alla flangia)
     user: 0
-    vel: 10           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
-    dwell_s: 5       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
+    vel: 25           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
+    dwell_s: 3       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
                        # confermato la posa centrata (riduce il motion blur)
     pointing_gate_deg: 15   # se alla 1a posa l'asse ottico e' oltre X deg dal
                             # centroide -> ABORT (catena non corretta)
@@ -205,13 +206,14 @@ acquisition:
       # Prosilica GC1020C (GigE Vision). Needs Vimba X on the robot PC and the PC's
       # network adapter on the camera's subnet (README §1.7). Only one program at a
       # time can stream from it: close Vimba X Viewer / arv-viewer first.
+      driver: auto           # auto | vimba (Vimba X, Win/Linux) | aravis (macOS); auto = vimba if vmbpy is installed
       id: null               # IP (e.g. "192.168.1.121") or Vimba X camera ID; null = the only camera
       width: 1024
       height: 768
       exposure_us: null      # null = auto exposure; a number = manual, in microseconds
       gain_db: null          # null = auto gain; a number = manual, in dB
       white_balance_auto: true
-      packet_size: null      # bytes; null = negotiated by Vimba X, 1500 on a USB-Ethernet adapter
+      packet_size: null      # bytes; null = negotiated by the driver, 1500 on a USB-Ethernet adapter
       pixel_format: null     # null = BGR8/RGB8 from the camera, else Bayer debayered on the PC
       # If the camera disconnects (cable pulled, power lost) the acquisition waits
       # up to this many seconds for it to come back and then resumes at the same

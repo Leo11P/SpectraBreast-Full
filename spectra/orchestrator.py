@@ -591,6 +591,9 @@ def run_full(
     do_validation = "validation" in cfg.stages
 
     out: dict[str, Any] = {"sample": sample, "date": date, "skipped_vision": False}
+    from .progress import phase as _phase
+    _steps = [s for s in ("vision", "registration", "validation") if s in cfg.stages]
+    _phase("plan", f"stages {' → '.join(_steps) or '-'}", steps=_steps + ["done"])
 
     # Timing of the stages (spectra/timing.py): timing_job.json, merged with
     # this PC's part (acquisition, Mufasa) in validation/timing/timing.xlsx.
@@ -603,6 +606,7 @@ def run_full(
         timing.reset(tfile, sample=sample, stages=list(cfg.stages))
 
     if do_vision:
+        _phase("vision", f"vision ({model})")
         if not force_vision and vision_outputs_present(cfg.results_root, sample, cfg.results_date,
                                                        model=model):
             print(f"\n[orchestrator] Vision outputs already exist at "
@@ -626,6 +630,7 @@ def run_full(
         print("[orchestrator] Vision stage disabled (not in cfg.stages).")
 
     if do_registration:
+        _phase("registration", f"registration ({cfg.registration.mode})")
         if do_vision:
             # Registration consumes exactly the vision run of THIS invocation
             # (just produced, or the one for this date that caused the skip).
@@ -658,6 +663,7 @@ def run_full(
         print("[orchestrator] Registration stage disabled (not in cfg.stages).")
 
     if do_validation:
+        _phase("validation", "validation")
         from .validation import run_validation_stage
 
         # The vision run of this invocation; without vision, this date's run
@@ -683,6 +689,7 @@ def run_full(
         except Exception as exc:
             print(f"[timing] timing.xlsx not written: {exc}")
 
+    _phase("done", "full pipeline completed", ok=True)
     print("\n" + "=" * 68)
     print("SPECTRA FULL COMPLETED")
     print("=" * 68)

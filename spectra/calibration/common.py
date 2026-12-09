@@ -118,7 +118,7 @@ def pose_to_T(pose, order="ZYX"):
 
 
 def read_pose(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         txt = f.read().strip().replace('[', '').replace(']', '').replace(';', ',')
     vals = [float(v) for v in (txt.split(',') if ',' in txt else txt.split())]
     if len(vals) < 6:
@@ -212,7 +212,7 @@ def load_intrinsics(cfg):
         if not os.path.exists(path):
             print(f"    {os.path.basename(path)} not found: reading factory "
                   "intrinsics from the connected RealSense...")
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 json.dump(_read_realsense_live(cfg), f, indent=2)
     elif source == "opencv":
         path = P["intr_opencv"]
@@ -223,7 +223,7 @@ def load_intrinsics(cfg):
         if not path or not os.path.exists(path):
             raise SystemExit(f"calibration.intrinsics.file not found: {path}")
 
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         d = json.load(f)
     K, D = np.array(d["K"], float), np.array(d["D"], float)
     info = {"source": source, "path": path, "img_size": d.get("img_size")}

@@ -37,8 +37,12 @@ def init_rerun(
     No network connection, nothing to wait for; the file is complete as soon
     as :func:`rerun_flush` returns. Without ``rrd_path`` nothing is recorded.
 
-    ``live_viewer=True``: stream to a Rerun viewer on ``grpc_port`` and, if
-    ``rrd_path`` is given, also to the ``*.rrd`` file (multi-sink).
+    ``live_viewer=True``: stream to the Rerun viewer listening on
+    ``grpc_port`` (the shared cell viewer, spectra/acquisition/rerun_hub.py:
+    started if it is not running) and, if ``rrd_path`` is given, also to the
+    ``*.rrd`` file (multi-sink). The run is its own recording in that window,
+    next to the live cell recording. Never opens a second server on the port
+    (the old ``serve_grpc`` collided with the viewer already listening there).
     """
     if not HAS_RERUN:
         return
@@ -46,7 +50,16 @@ def init_rerun(
         rr.disconnect()
     except Exception:
         pass
-    rr.init(app_name)
+    import os
+    import time as _time
+    run_id = os.environ.get("SPECTRA_RECORDING_ID") or f"{app_name}-{_time.strftime('%Y%m%d-%H%M%S')}"
+    rr.init(app_name, recording_id=run_id)
+    if rrd_path is not None:                 # readable name in Rerun's recordings list
+        try:
+            from ..acquisition.rerun_hub import result_names
+            rr.send_recording_name(result_names(rrd_path)[1] + _time.strftime(" · %H:%M"))
+        except Exception:
+            pass
     port = int(grpc_port)
     rrd = Path(rrd_path) if rrd_path is not None else None
     if rrd is not None:
@@ -62,9 +75,15 @@ def init_rerun(
             return
         rr.save(str(rrd))
         return
+    gurl = f"rerun+http://127.0.0.1:{port}/proxy"
+    try:  # make sure a viewer listens there (reuses the TUI's cell viewer)
+        from ..acquisition import rerun_hub as _hub
+        if port == _hub.PORT:
+            _hub.spawn_detached(wait_s=10.0)
+    except Exception:
+        pass
     if rrd is not None:
         p = str(rrd)
-        gurl = f"rerun+http://127.0.0.1:{port}/proxy"
         set_sinks = getattr(rr, "set_sinks", None)
         if callable(set_sinks) and hasattr(rr, "FileSink") and hasattr(rr, "GrpcSink"):
             last_exc: Exception | None = None
@@ -89,7 +108,7 @@ def init_rerun(
             rprint(
                 f"[yellow]Rerun: set_sinks / FileSink / GrpcSink missing; gRPC only (no {p}).[/yellow]"
             )
-    rr.serve_grpc(grpc_port=port)
+    rr.connect_grpc(gurl)
 
 
 def _save_blueprint_file(

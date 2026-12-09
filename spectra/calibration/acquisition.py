@@ -40,15 +40,65 @@ def _store_factory_intrinsics(cfg, cam):
     path = cfg["_paths"]["intr_realsense"]
     new = common.realsense_intrinsics(cam.profile, cam.rs)
     if not os.path.exists(path):
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(new, f, indent=2)
         print(f"[Intrinsics] factory values saved to {path}")
         return
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         old = json.load(f)
     if not np.allclose(np.array(old["K"]), np.array(new["K"]), atol=1e-3):
         print(f"[Intrinsics] WARNING: {path} differs from the connected camera "
               "(different unit or resolution?). File NOT overwritten.")
+
+
+# ------------------------------------------------- shared Rerun window ---
+class _HubMirror:
+    """Mirrors the annotated preview into the shared Rerun window (the live
+    viewer handed the camera over to us, so its "Live camera" view would
+    freeze otherwise). Only if a viewer is already open; never fatal."""
+
+    HZ = 5.0
+
+    def __init__(self):
+        self.rr, self.hub, self.t = None, None, 0.0
+        try:
+            from ..acquisition import rerun_hub as hub
+            if not hub.viewer_running():
+                return
+            import rerun as rr
+            rr.init(hub.APP_ID, recording_id=hub.RECORDING_ID, spawn=False)
+            rr.send_recording_name(hub.CELL_NAME)
+            rr.connect_grpc(hub.proxy_url())
+            self.rr, self.hub = rr, hub
+        except Exception as e:
+            print(f"[viz] Rerun mirror off: {e}")
+
+    def frame(self, vis):
+        if self.rr is None or time.time() - self.t < 1.0 / self.HZ:
+            return
+        self.t = time.time()
+        try:
+            self.rr.log("world/camera/image", self.rr.CoordinateFrame("camera_image"),
+                        self.hub.live_image(vis))
+            self.rr.log(f"{self.hub.UPRIGHT_ORIGIN}/image", self.hub.live_image(vis))   # 2D view
+        except Exception as e:
+            print(f"[viz] Rerun mirror stopped: {e}")
+            self.rr = None
+
+    def status(self, msg, level="INFO"):
+        if self.rr is not None:
+            try:
+                self.rr.log("status", self.rr.TextLog(msg, level=level))
+            except Exception:
+                pass
+
+
+def _phase(key, text="", **info):
+    try:
+        from ..progress import phase
+        phase(key, text, **info)
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------- acquisition ---
@@ -89,6 +139,11 @@ def run(cfg, which):
 
     win = f"{cam.kind} - {which} (ENTER = save, q/ESC = quit)"
     cv.namedWindow(win, cv.WINDOW_NORMAL)
+    mirror = _HubMirror()
+    mirror.status(f"{which}: drag mode ON, move the arm by hand; ENTER in the OpenCV "
+                  f"window saves a view ({target} wanted)")
+    _phase("views", f"drag the arm; ENTER saves a view (0/{target})", k=0, n=target,
+           steps=["views", "done"])
     saved, frame_i, corners = 0, 0, None
     flash_msg, flash_until = "", 0.0
     try:
@@ -117,6 +172,7 @@ def run(cfg, which):
                 cv.putText(vis, flash_msg, (10, 70), cv.FONT_HERSHEY_SIMPLEX, 0.9,
                            (0, 0, 255), 2)
             cv.imshow(win, vis)
+            mirror.frame(vis)
             key = cv.waitKey(1) & 0xFF
 
             if cv.getWindowProperty(win, cv.WND_PROP_VISIBLE) < 1 or key in KEY_QUIT:
@@ -142,13 +198,15 @@ def run(cfg, which):
 
             tag = f"{n_next:04d}"
             cv.imwrite(os.path.join(save_dir, f"img{tag}.png"), snap)
-            with open(os.path.join(save_dir, f"posa{tag}.txt"), "w") as fp:
+            with open(os.path.join(save_dir, f"posa{tag}.txt"), "w", encoding="utf-8") as fp:
                 fp.write(",".join(f"{v:.6f}" for v in tcp))
             saved += 1
             n_next += 1
             print(f"  [OK] img{tag}.png + posa{tag}.txt ({saved}/{target})  "
                   f"TCP={[round(v, 1) for v in tcp]}")
             flash_msg, flash_until = f"Saved {tag}", time.time() + 1.0
+            mirror.status(f"{which}: saved img{tag}.png ({saved}/{target})")
+            _phase("views", f"saved img{tag}.png ({saved}/{target})", k=saved, n=target)
     except KeyboardInterrupt:
         print("\n(interrupted)")
     finally:
@@ -162,4 +220,5 @@ def run(cfg, which):
         cam.stop()
         cv.destroyAllWindows()
     print(f"[{which}] {saved} new views saved in {save_dir}")
+    _phase("done", f"{saved} new views in {save_dir}")
     return saved

@@ -89,10 +89,19 @@ DEFAULTS = {
     "cpus": 8, "mem": "64G", "time": "12:00:00", "job_name": "spectra",
     "wait": True, "poll_s": 20, "pull_results": True, "detach_pull": True,
     "pull_patterns": ["registration/*.xlsx", "registration/*.rrd", "registration/*.rbl",
-                      "validation/vision/*", "validation/registration/*", "validation/timing/*"],
+                      "validation/vision/*", "validation/registration/*", "validation/timing/*",
+                      "vision/rerun/*.rrd"],
 }
 # Always downloaded with the stages' results: the timing of the run (spectra/timing.py).
 ALWAYS_PULL = ("validation/timing/*",)
+
+
+def _phase(key, text="", **info):
+    """`__PHASE__` progress line for the TUI (spectra/progress.py; inlined:
+    this script also runs standalone)."""
+    if os.environ.get("SPECTRA_PHASES"):
+        print("__PHASE__" + json.dumps({"phase": key, "text": text, **info}, default=str),
+              flush=True)
 
 
 def _timing():
@@ -740,6 +749,7 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
         jobid = out.split()[-1] if code == 0 and out else ""
         if not jobid.isdigit():
             raise SystemExit(f"[remote] sbatch failed:\n{err or out}")
+        _phase("mufasa", f"job {jobid} submitted", sub="submitted", jobid=jobid)
         print(f"[remote] submitted job {jobid} (qos {r['qos']}). "
               f"Log on Mufasa: {job_dir}/slurm-{jobid}.out")
         lap("job script + sbatch")
@@ -769,6 +779,7 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
         print(f"[remote] results on Mufasa: {r_sample}")
         if not pull:
             return jobid, state
+        _phase("pull", "downloading the results")
         if watcher:
             print(f"[remote] download in the background (log: {watcher['log']}) ...")
             done = wait_marker(watcher["done"], timeout_s=3600)
@@ -791,6 +802,7 @@ def wait_job(client, r, jobid, verbose=False):
         state = job_state(client, r, jobid)
         if verbose and state != last:
             print(f"  [{time.strftime('%H:%M:%S')}] {state}", flush=True)
+            _phase("mufasa", f"job {jobid}: {state}", sub=state.lower(), jobid=jobid)
             last = state
         # UNKNOWN right after sbatch can be a short accounting delay
         unknown = unknown + 1 if state == "UNKNOWN" else 0

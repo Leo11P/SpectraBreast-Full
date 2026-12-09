@@ -1,0 +1,61 @@
+# The robot-cell tools (TUI, self-tests, network scripts) on the three OSes a
+# robot laptop can run. No hardware here: the offline parts only.
+name: cell-tools
+
+on:
+  push:
+    branches: [tui]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Aravis (macOS camera driver)
+        if: runner.os == 'macOS'
+        run: brew install aravis gobject-introspection pkg-config
+
+      - name: Environment (robot laptop)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig; fi
+          uv sync --extra acquisition
+
+      - name: URDF + meshes (pinned)
+        run: uv run python scripts/get_fairino_urdf.py
+
+      - name: Unit + TUI tests
+        run: uv run --with pytest pytest -q tests
+
+      - name: Offline self-tests (no hardware, no viewer)
+        if: success() || failure()
+        run: uv run spectra selftest config acq-config calibration urdf collision deps yaml-edit
+
+      - name: Network scripts parse (bash)
+        if: (success() || failure()) && runner.os != 'Windows'
+        shell: bash
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+
+      - name: Network scripts lint (shellcheck)
+        if: (success() || failure()) && runner.os == 'Linux'
+        run: shellcheck -S warning scripts/*.sh
+
+      - name: Network scripts parse (PowerShell)
+        if: (success() || failure()) && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem scripts\*.ps1) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs) { $errs | ForEach-Object { Write-Error "$($f.Name): $_" }; exit 1 }
+            Write-Output "$($f.Name): OK"
+          }

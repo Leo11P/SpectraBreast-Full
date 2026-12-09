@@ -76,7 +76,7 @@ def run(cfg):
     out = {"K": K.tolist(), "D": D.tolist(), "img_size": list(img_size),
            "source": "opencv calibrateCamera", "rms_px": float(rms),
            "mean_reproj_px": float(mean_reproj), "n_views": len(used)}
-    with open(P["intr_opencv"], "w") as f:
+    with open(P["intr_opencv"], "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
     print(f"\n[Output] {P['intr_opencv']}")
     if cfg["intrinsics"]["source"] != "opencv":
