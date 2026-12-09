@@ -107,6 +107,7 @@ class CollisionGuard:
         # lifted to cfg['camera_box'] by acquire.load_config (fallback to the rerun-viz
         # project config.yaml only for backward compatibility).
         self.camera_box_cfg = cfg.get("camera_box") if isinstance(cfg, dict) else None
+        self.cfg = cfg if isinstance(cfg, dict) else {}
         self.T_c2g = None if T_c2g is None else np.asarray(T_c2g, float)
         self.euler_order = str(euler_order or "ZYX")
 
@@ -135,20 +136,26 @@ class CollisionGuard:
             if os.path.isdir(src) and src not in sys.path:
                 sys.path.append(src)
             import collision_fr5 as col
+            import end_effector
 
             urdf = os.path.join(self.repo_dir, "fairino_description",
                                 "urdf", "fairino5_v6.urdf")
 
+            # what is on the flange (acquisition.end_effector; None = camera box only)
+            ee = end_effector.from_cfg(self.cfg)
+            end_effector.apply_to_collision_module(col, ee)
             # camera box: default.yaml[acquisition] (camera_box:) is the ONLY expected source;
-            # fallback to the rerun-viz project config.yaml only if missing.
+            # fallback to the rerun-viz project config.yaml only if missing. Not
+            # needed when the mount is all CAD meshes.
             CB = self.camera_box_cfg
-            if CB is None:
+            if CB is None and end_effector.uses_camera_box(ee):
                 CB = self._fallback_camera_box()
             # hand-eye: the PIPELINE one (default.yaml[acquisition]), NEVER another project's
             # -- otherwise the camera box ends up in the wrong place relative to
             # the real robot and the camera-vs-link check is unreliable.
-            T_c2g = self.T_c2g if self.T_c2g is not None else np.array(
+            T_c2g = self.T_c2g if self.T_c2g is not None else (np.array(
                 CB.get("T_cam2gripper", self._fallback_camera_box()["T_cam2gripper"]), float)
+                if CB is not None else np.eye(4))
 
             # --- uniform floor rule at floor_margin_mm (base excluded) ---
             col.URDF_PATH = urdf
@@ -158,21 +165,25 @@ class CollisionGuard:
             col.FLOOR_IGNORE_LINKS = {"base_link"}
             # --- camera+adapter geometry (hand-eye referred to wrist3) ------
             col.T_CAM2GRIPPER_MM = np.asarray(T_c2g, float)
-            col.CAM_BOX_L_MM = float(CB["length_mm"])
-            col.CAM_BOX_W_MM = float(CB["width_mm"])
-            col.CAM_BOX_H_MM = float(CB["height_mm"])
-            col.SUPPORT_EXTENSION_MM = float(CB["support_extension_mm"])
-            col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
-                                                 CB.get("margin_mm", 10.0)))
+            if CB is not None:
+                col.CAM_BOX_L_MM = float(CB["length_mm"])
+                col.CAM_BOX_W_MM = float(CB["width_mm"])
+                col.CAM_BOX_H_MM = float(CB["height_mm"])
+                col.SUPPORT_EXTENSION_MM = float(CB["support_extension_mm"])
+                col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
+                                                     CB.get("margin_mm", 10.0)))
 
             self.model = col.FR5CollisionModel(
                 urdf_path=urdf,
                 mesh_root=os.path.join(self.repo_dir, "fairino_description"),
                 verbose=False)
+            if self.T_c2g is not None:
+                end_effector.check_camera_vs_hand_eye(ee, self.T_c2g)
             self.col = col
             self.available = True
             print(f"[collision] URDF+FCL model loaded (floor z>={self.floor_margin_mm:.0f}mm, "
-                  f"sample cube +/-{self.sample_tol_mm.tolist()}mm)")
+                  f"sample cube +/-{self.sample_tol_mm.tolist()}mm; "
+                  + ("camera box" if ee is None else end_effector.describe(ee)) + ")")
         except Exception as exc:
             print(f"[collision] warning: model NOT loaded ({exc}); "
                   "geometric checks disabled (only the native backstop remains)")
@@ -299,10 +310,11 @@ class CollisionGuard:
             return self._cube_hit_aabb()
         fcl = self._fcl
         req = fcl.CollisionRequest()
-        # camera (oriented box) vs cube
-        res = fcl.CollisionResult()
-        if fcl.collide(self.model.fcl_cam, self._cube_obj, req, res) and res.is_collision:
-            return True, "camera"
+        # end effector (camera box / CAD meshes) vs cube
+        for b in self.model.tool_bodies:
+            res = fcl.CollisionResult()
+            if fcl.collide(b["obj"], self._cube_obj, req, res) and res.is_collision:
+                return True, ("camera" if b["kind"] == "camera_box" else b["name"])
         # link (mesh) vs cube
         for name, obj in self.model.fcl_link.items():
             if name == "base_link":
@@ -324,10 +336,11 @@ class CollisionGuard:
             pv = (Tl[name][:3, :3] @ V.T).T + Tl[name][:3, 3]
             if _aabb_overlap(pv.min(axis=0), pv.max(axis=0), self.cube_min, self.cube_max):
                 return True, name
-        Tc2b = Tl["wrist3_link"] @ self.model.camera_pose_in_flange()
-        cc = (Tc2b @ self.model._cam_corners_local)[:3, :].T
-        if _aabb_overlap(cc.min(axis=0), cc.max(axis=0), self.cube_min, self.cube_max):
-            return True, "camera"
+        for b in self.model.tool_bodies:
+            Tb = Tl["wrist3_link"] @ self.model.tool_body_pose_in_flange(b)
+            cc = b["points_local"] @ Tb[:3, :3].T + Tb[:3, 3]
+            if _aabb_overlap(cc.min(axis=0), cc.max(axis=0), self.cube_min, self.cube_max):
+                return True, ("camera" if b["kind"] == "camera_box" else b["name"])
         return False, None
 
     def config_safe(self, q_deg):
@@ -343,7 +356,7 @@ class CollisionGuard:
             reasons.append("self-collision")
         if res["camera_collisions"]:
             links = ",".join(n for n, _ in res["camera_collisions"])
-            reasons.append(f"camera-vs-link ({links})")
+            reasons.append(f"end-effector-vs-link ({links})")
         if res["floor_violations"]:
             names = ",".join(n for n, _ in res["floor_violations"])
             reasons.append(f"below floor height ({names})")

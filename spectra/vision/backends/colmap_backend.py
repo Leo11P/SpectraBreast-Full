@@ -69,19 +69,43 @@ def read_colmap_array(path: Path) -> np.ndarray:
     return arr[..., 0] if ch == 1 else arr
 
 
-def _link_images(image_paths, out_dir: Path) -> list[str]:
+def _clahe(src: Path, dst: Path, clip_limit: float, tiles: int) -> None:
+    """CLAHE on the L channel (Lab) of ``src`` written to ``dst`` (PNG, lossless)."""
+    import cv2
+
+    bgr = cv2.imread(str(src), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise RuntimeError(f"cannot read {src}")
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=(int(tiles), int(tiles)))
+    lab[..., 0] = clahe.apply(lab[..., 0])
+    if not cv2.imwrite(str(dst), cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)):
+        raise RuntimeError(f"cannot write {dst}")
+
+
+def _link_images(image_paths, out_dir: Path, ccfg: ColmapConfig | None = None) -> list[str]:
     """The images under unique names in one folder (COLMAP reads a folder):
-    '<index>_<name>', so the database order is the views' order."""
+    '<index>_<name>', so the database order is the views' order. With
+    ``contrast: clahe`` they are contrast-enhanced copies (same names, PNG data)."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    clahe = ccfg is not None and ccfg.contrast == "clahe"
     names = []
     for i, src in enumerate(image_paths):
         name = f"{i:04d}_{Path(src).name}"
+        if clahe:
+            name = f"{Path(name).stem}.png"
         dst = out_dir / name
-        try:
-            os.symlink(Path(src).resolve(), dst)
-        except OSError:
-            shutil.copy2(src, dst)
+        if clahe:
+            _clahe(Path(src), dst, ccfg.clahe_clip_limit, ccfg.clahe_tile_grid)
+        else:
+            try:
+                os.symlink(Path(src).resolve(), dst)
+            except OSError:
+                shutil.copy2(src, dst)
         names.append(name)
+    if clahe:
+        print(f"COLMAP: CLAHE copies (clip {ccfg.clahe_clip_limit}, {ccfg.clahe_tile_grid}x"
+              f"{ccfg.clahe_tile_grid} tiles) for SIFT and PatchMatch")
     return names
 
 
@@ -124,23 +148,24 @@ def _known_pose_reconstruction(pycolmap, db_path: Path, names, T_world_cam):
     return rec
 
 
-def run_colmap(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstruction:
-    ccfg: ColmapConfig = cfg.colmap
+def sparse_and_undistort(ccfg: ColmapConfig, inputs: BackendInputs, label: str = "colmap") -> dict:
+    """Steps 1-3 + undistortion, shared by every MVS back-end that starts from
+    COLMAP's sparse model (colmap, acmm, acmmp, openmvs): SIFT, exhaustive
+    matching, mapping (or triangulation on the robot poses), then the dense
+    workspace ``mvs`` (images/ + sparse/, identity undistortion for PINHOLE).
+    Returns {pycolmap, ws, mvs_dir, names, K_gt, T_gt, sparse_info}."""
     pycolmap = _import_pycolmap()
-    if not getattr(pycolmap, "has_cuda", False):
-        raise RuntimeError("This pycolmap has no CUDA: PatchMatch stereo needs it. Install the "
-                           "colmap extra (pycolmap-cuda12) with bash Setup_env.sh colmap.")
     num_views = len(inputs.image_paths)
     if num_views < 2:
-        raise RuntimeError("COLMAP back-end needs at least two images.")
-    K_gt, T_gt = gt_conditioning(ccfg.conditioning, inputs, "colmap")
+        raise RuntimeError(f"{label} back-end needs at least two images.")
+    K_gt, T_gt = gt_conditioning(ccfg.conditioning, inputs, label)
 
     root = Path(inputs.work_dir) if inputs.work_dir is not None else Path.cwd()
-    ws = root / CACHE_DIR
+    ws = root / (CACHE_DIR if label == "colmap" else f".{label}_cache")
     if ws.exists():
         shutil.rmtree(ws)
     img_dir, db_path, sparse_dir, mvs_dir = ws / "images", ws / "database.db", ws / "sparse", ws / "mvs"
-    names = _link_images(inputs.image_paths, img_dir)
+    names = _link_images(inputs.image_paths, img_dir, ccfg)
     sparse_dir.mkdir(parents=True)
     device = pycolmap.Device.auto
     threads = int(ccfg.num_threads)
@@ -154,7 +179,7 @@ def run_colmap(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstru
     extraction.max_image_size = int(ccfg.max_image_size) if ccfg.max_image_size > 0 else extraction.max_image_size
     extraction.num_threads = threads
     extraction.sift.max_num_features = int(ccfg.max_num_features)
-    print(f"COLMAP ({ccfg.conditioning}): {num_views} images, SIFT ...")
+    print(f"COLMAP ({label}, {ccfg.conditioning}): {num_views} images, SIFT ...")
     pycolmap.extract_features(str(db_path), str(img_dir), image_names=names,
                               camera_mode=pycolmap.CameraMode.SINGLE, reader_options=reader,
                               extraction_options=extraction, device=device)
@@ -202,39 +227,64 @@ def run_colmap(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstru
     if ccfg.max_image_size > 0:
         undistort.max_image_size = int(ccfg.max_image_size)
     pycolmap.undistort_images(str(mvs_dir), str(model_dir), str(img_dir), undistort_options=undistort)
+    return {"pycolmap": pycolmap, "ws": ws, "mvs_dir": mvs_dir, "names": names,
+            "K_gt": K_gt, "T_gt": T_gt, "sparse_info": sparse_info}
+
+
+def run_colmap(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstruction:
+    ccfg: ColmapConfig = cfg.colmap
+    pycolmap = _import_pycolmap()
+    if not getattr(pycolmap, "has_cuda", False):
+        raise RuntimeError("This pycolmap has no CUDA: PatchMatch stereo needs it. Install the "
+                           "colmap extra (pycolmap-cuda12) with bash Setup_env.sh colmap.")
+    sp = sparse_and_undistort(ccfg, inputs, "colmap")
+    mvs_dir, names, K_gt, T_gt, ws = sp["mvs_dir"], sp["names"], sp["K_gt"], sp["T_gt"], sp["ws"]
+    sparse_info = sp["sparse_info"]
     pm = pycolmap.PatchMatchOptions()
     pm.max_image_size = int(ccfg.max_image_size)
     pm.window_radius = int(ccfg.patch_match_window_radius)
+    pm.window_step = int(ccfg.patch_match_window_step)
     pm.num_iterations = int(ccfg.patch_match_num_iterations)
+    pm.num_samples = int(ccfg.patch_match_num_samples)
+    pm.ncc_sigma = float(ccfg.patch_match_ncc_sigma)
     pm.geom_consistency = True
     pm.filter = True
     pm.filter_min_num_consistent = int(ccfg.min_consistent_views)
-    print("COLMAP: PatchMatch stereo ...")
+    pm.filter_min_ncc = float(ccfg.filter_min_ncc)
+    pm.filter_min_triangulation_angle = float(ccfg.filter_min_triangulation_angle)
+    pm.filter_geom_consistency_max_cost = float(ccfg.filter_geom_consistency_max_cost)
+    print(f"COLMAP: PatchMatch stereo (window {pm.window_radius}/step {pm.window_step}, "
+          f"min NCC {pm.filter_min_ncc:g}, min tri. angle {pm.filter_min_triangulation_angle:g} deg, "
+          f"min consistent {pm.filter_min_num_consistent}) ...")
     pycolmap.patch_match_stereo(str(mvs_dir), options=pm)
 
     return _assemble(ccfg, inputs, mvs_dir, names, K_gt, T_gt, ws, sparse_info)
 
 
-def _assemble(ccfg, inputs, mvs_dir: Path, names, K_gt, T_gt, ws: Path, sparse_info: dict) -> RawReconstruction:
-    """Depth maps of the undistorted model -> per-view world point maps."""
+def _colmap_geometric_depth(mvs_dir: Path, i: int, name: str, Hn: int, Wn: int) -> np.ndarray:
+    dpath = mvs_dir / "stereo" / "depth_maps" / f"{name}.geometric.bin"
+    d = read_colmap_array(dpath) if dpath.is_file() else np.zeros((Hn, Wn), np.float32)
+    if d.shape != (Hn, Wn):
+        raise RuntimeError(f"{dpath}: depth map {d.shape[::-1]} != camera {Wn}x{Hn}")
+    return d
+
+
+def load_dense_model(mvs_dir: Path, names, image_paths):
+    """Cameras of the undistorted model in the views' order: (K_net [V,3,3]
+    OpenCV, T_world_cam [V,4,4], geometries, original RGB images, sizes [(Hn, Wn)])."""
     import pycolmap
     from PIL import Image
 
     rec = pycolmap.Reconstruction(str(mvs_dir / "sparse"))
     by_name = {im.name: im for im in rec.images.values()}
-    depth, Ks, T_world_cam, geometries, originals = [], [], [], [], []
-    for name, path in zip(names, inputs.image_paths):
+    Ks, T_world_cam, geometries, originals, sizes = [], [], [], [], []
+    for name, path in zip(names, image_paths):
         im = by_name[name]
         cam = rec.cameras[im.camera_id]
         with Image.open(path) as pil:
             rgb = np.asarray(pil.convert("RGB"), dtype=np.uint8)
         H0, W0 = rgb.shape[:2]
         Wn, Hn = int(cam.width), int(cam.height)
-        dpath = mvs_dir / "stereo" / "depth_maps" / f"{name}.geometric.bin"
-        d = read_colmap_array(dpath) if dpath.is_file() else np.zeros((Hn, Wn), np.float32)
-        if d.shape != (Hn, Wn):
-            raise RuntimeError(f"{dpath}: depth map {d.shape[::-1]} != camera {Wn}x{Hn}")
-        depth.append(d)
         Ks.append(_opencv_K(cam))
         T_world_cam.append(invert_rigid(np.vstack([np.asarray(im.cam_from_world().matrix()), [0, 0, 0, 1]])))
         sx, sy = Wn / float(W0), Hn / float(H0)
@@ -242,18 +292,44 @@ def _assemble(ccfg, inputs, mvs_dir: Path, names, K_gt, T_gt, ws: Path, sparse_i
             original_height=H0, original_width=W0, resized_height=Hn, resized_width=Wn,
             network_height=Hn, network_width=Wn, scale_x=sx, scale_y=sy, crop_left=0.0, crop_top=0.0))
         originals.append(rgb)
+        sizes.append((Hn, Wn))
+    return np.stack(Ks), np.stack(T_world_cam), geometries, originals, sizes
+
+
+def _assemble(ccfg, inputs, mvs_dir: Path, names, K_gt, T_gt, ws: Path, sparse_info: dict, *,
+              backend_name: str = "colmap", depth_maps: np.ndarray | None = None,
+              dense_info: dict | None = None) -> RawReconstruction:
+    """Depth maps of the undistorted model -> per-view world point maps.
+    ``depth_maps`` [V,Hn,Wn] (0 = none) from another MVS (acmm, openmvs, ...);
+    None = COLMAP's geometric depth maps."""
     from .common import unproject_depth
 
-    depth = np.stack(depth)
-    K_net = np.stack(Ks)
-    T_world_cam = np.stack(T_world_cam)
+    K_net, T_world_cam, geometries, originals, sizes = load_dense_model(mvs_dir, names, inputs.image_paths)
+    if depth_maps is None:
+        depth = np.stack([_colmap_geometric_depth(mvs_dir, i, n, *hw) for i, (n, hw) in enumerate(zip(names, sizes))])
+    else:
+        depth = np.asarray(depth_maps, dtype=np.float32)
     valid = np.isfinite(depth) & (depth > 0)
-    points = unproject_depth(depth, K_net, T_world_cam)
-    print(f"COLMAP dense: {int(valid.sum()):,} depth pixels over {len(names)} views")
+    print(f"{backend_name} dense: {int(valid.sum()):,} depth pixels over {len(names)} views")
+    confidence = valid.astype(np.float32)
+    prior_info = None
+    if ccfg.prior_run_dir:
+        from .depth_prior import fill_with_prior, resolve_prior_dir
+
+        prior_dir = resolve_prior_dir(ccfg.prior_run_dir, inputs.work_dir, inputs.image_paths)
+        depth, valid, filled, prior_info = fill_with_prior(
+            np.where(valid, depth, 0.0).astype(np.float32), valid, K_net, T_world_cam, prior_dir,
+            sigma_px=ccfg.prior_residual_sigma_px, max_residual_rel=ccfg.prior_max_residual_rel,
+            min_weight=ccfg.prior_min_weight, max_hole_dist_px=ccfg.prior_max_hole_dist_px,
+            icp_iters=ccfg.prior_icp_iters, aruco_detections=inputs.aruco_detections,
+            K_orig=np.stack([np.diag([1.0 / g.scale_x, 1.0 / g.scale_y, 1.0]) @ k
+                             for g, k in zip(geometries, K_net)]))
+        confidence = np.where(filled, np.float32(ccfg.prior_confidence), valid.astype(np.float32))
+    points = unproject_depth(np.where(valid, depth, 0.0), K_net, T_world_cam)
     raw = assemble_feedforward(
-        backend_name="colmap",
+        backend_name=backend_name,
         variant=None if ccfg.conditioning == "none" else ccfg.conditioning,
-        point_maps=points, valid=valid, confidence=valid.astype(np.float32),
+        point_maps=points, valid=valid, confidence=confidence,
         T_world_cam=T_world_cam, K_network=K_net,
         geometries=geometries, originals=originals,
         voxel_size_rel=ccfg.voxel_size_rel, max_points=ccfg.max_points,
@@ -268,6 +344,17 @@ def _assemble(ccfg, inputs, mvs_dir: Path, names, K_gt, T_gt, ws: Path, sparse_i
             "gt_intrinsics_used": K_gt is not None,
             "sparse": sparse_info,
             "dense_valid_pixels": int(valid.sum()),
+            "contrast": ccfg.contrast,
+            "dense": dense_info if dense_info is not None else {"method": "colmap_patch_match",
+                "window_radius": ccfg.patch_match_window_radius,
+                "window_step": ccfg.patch_match_window_step,
+                "num_iterations": ccfg.patch_match_num_iterations,
+                "num_samples": ccfg.patch_match_num_samples,
+                "filter_min_ncc": ccfg.filter_min_ncc,
+                "filter_min_triangulation_angle": ccfg.filter_min_triangulation_angle,
+                "filter_min_num_consistent": ccfg.min_consistent_views,
+            },
+            "prior_fill": prior_info,
         },
     )
     raw.cache_dirs = [ws]
@@ -277,4 +364,4 @@ def _assemble(ccfg, inputs, mvs_dir: Path, names, K_gt, T_gt, ws: Path, sparse_i
 #: entry point used by the registry (backends/registry.py)
 run = run_colmap
 
-__all__ = ["read_colmap_array", "run", "run_colmap"]
+__all__ = ["load_dense_model", "read_colmap_array", "run", "run_colmap", "sparse_and_undistort"]
