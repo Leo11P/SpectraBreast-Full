@@ -64,7 +64,7 @@ def save_pointcloud_as_ply(
     header.append("end_header")
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(header) + "\n")
         if num_points == 0:
             return path
@@ -144,7 +144,7 @@ def save_mesh_as_ply(
     vertex_data = np.concatenate(vertex_parts, axis=1)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(header) + "\n")
         if len(vertex_data) > 0:
             np.savetxt(f, vertex_data, fmt=vertex_fmt)

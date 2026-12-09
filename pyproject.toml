@@ -23,6 +23,7 @@ dependencies = [
     "paramiko>=5.0.0",
     "openpyxl>=3.1",
     "pip>=26.1.2",
+    "textual>=0.80",
 ]
 
 [project.optional-dependencies]
@@ -30,10 +31,14 @@ dependencies = [
 # vmbpy drives the Prosilica GC1020C (acquisition.camera.type: gc1020c) and also
 # needs Vimba X installed on the PC (GigE transport layer, README §1.7).
 acquisition = [
-    "pyrealsense2>=2.59.1.11053",
+    "pyrealsense2>=2.59.1.11053 ; sys_platform != 'darwin'",   # no macOS ARM wheel; only for type: realsense
     "vmbpy>=1.2 ; sys_platform == 'win32' or sys_platform == 'linux'",
+    # macOS: the GC1020C through Aravis (no vmbpy/Vimba X build for Apple Silicon).
+    # Needs `brew install aravis gobject-introspection pkg-config` first.
+    "pygobject>=3.50,<3.52 ; sys_platform == 'darwin'",
     "python-fcl>=0.7.0.11",
     "trimesh>=4.0",
+    "scipy>=1.11",           # trimesh mesh graphs: scripts/paint_fr5_urdf.py (3D robot view)
 ]
 # Vision + registration on THIS machine: Mufasa / GPU servers, and the robot PC
 # only when mufasa.enabled is false. Model-independent: what a reconstruction
@@ -98,6 +103,9 @@ colmap = [
 # vision.backend: dust3r and pow3r use the `mast3r` extra (same packages; code
 # cloned in the repo: mast3r/dust3r, pow3r/, README §1.2).
 gpu-raycast = ["cupy-cuda12x>=12.0"]
+# `spectra space`: VGGT-Omega on the public Hugging Face Space (quick visual
+# check from any laptop, no GPU / Mufasa). Base dependencies cover the rest.
+space = ["gradio-client>=1.3"]
 
 [project.scripts]
 spectra = "spectra.cli:main"

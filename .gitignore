@@ -27,8 +27,7 @@ asmk/
 pow3r/
 .venv-*/
 
-# data (input / output)
-DATA/
+# data (input / output): DATA/* above (keeps the GC1020C calibration)
 RESULTS/
 input_data/
 *.hdr
@@ -49,3 +48,10 @@ checkpoints/
 *.STL
 *.dae
 *.pyd
+
+# per-PC / generated
+.DS_Store
+configs/.backup/
+scripts/net.local.env
+/calibration/
+spectra/acquisition/fairino_description/meshes/fairino5_v6_painted/

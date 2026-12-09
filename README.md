@@ -302,7 +302,8 @@ from the lab copy in `Fairino/VisuoServoing/`:
 mkdir -p spectra/acquisition/fairino
 cp <FAIRINO>/fairino/Robot.py spectra/acquisition/fairino/
 
-# FR5 URDF + meshes — keep the fairino_description/ folder name, the URDF
+# FR5 URDF + meshes (official source: github.com/FAIR-INNOVATION/frcobot_ros2,
+# folder fairino_description/) — keep the fairino_description/ folder name, the URDF
 # references its meshes as package://fairino_description/meshes/...
 mkdir -p spectra/acquisition/fairino_description/urdf spectra/acquisition/fairino_description/meshes
 cp <FAIRINO>/fairino_description/urdf/fairino5_v6.urdf spectra/acquisition/fairino_description/urdf/
@@ -356,6 +357,45 @@ through Allied Vision **Vimba X**:
    acquisition refuses to start without its `intrinsics_opencv.json` and
    `cam2gripper.txt`; it also refuses while `acquisition.camera.gc1020c.camera_box`
    (camera + lens + bracket envelope for the collision checks) is not measured.
+
+#### Another robot laptop (Windows / Ubuntu / macOS)
+
+Step by step, from a fresh laptop to the TUI driving the cell (camera driver,
+network scripts per OS, URDF, calibration, Mufasa key):
+[docs/SETUP_NEW_PC.md](docs/SETUP_NEW_PC.md). The URDF + meshes come from
+`uv run python scripts/get_fairino_urdf.py` on every OS (pinned files).
+
+#### macOS robot PC (Apple Silicon)
+
+Vimba X / `vmbpy` have no Apple Silicon build, so on macOS the GC1020C is driven
+through **Aravis** (`acquisition.camera.gc1020c.driver: auto` picks it when
+`vmbpy` is missing):
+
+```bash
+brew install aravis gobject-introspection pkg-config
+PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig uv sync --extra acquisition   # builds pygobject
+```
+
+Network (robot `192.168.58.2`, camera `192.168.1.121`, same switch, USB adapter
+`en7`): the camera subnet comes from the "GC1020C Camera" network service
+(`192.168.1.50/24`); the robot subnet is a temporary alias:
+
+```bash
+sudo scripts/net_up.sh     # adds 192.168.58.50/24 to the adapter (gone on unplug/reboot)
+sudo scripts/net_down.sh   # removes it
+uv run spectra hwcheck     # network + robot (joints, safety) + camera (fps), read-only
+uv run spectra tui         # terminal UI + one Rerun window: 1 Run · 2 Robot · 3 Setup ·
+                           # 4 Tests · 5 Logs · 6 Guide; live status pills and STOP on top
+uv run spectra selftest --group offline   # the Tests tab from the terminal (--list)
+uv run spectra show-results               # newest vision/registration .rrd into Rerun
+```
+
+Operator guide (also the TUI's Guide tab): [docs/CELL_GUIDE.md](docs/CELL_GUIDE.md).
+
+The terminal app needs **System Settings → Privacy & Security → Local Network**,
+otherwise every connection fails with "No route to host" (restart the app, or
+the herdr/tmux server, after enabling it). Robot web UI: http://192.168.58.2.
+The packet size is capped at the adapter MTU (1500) automatically.
 
 ---
 

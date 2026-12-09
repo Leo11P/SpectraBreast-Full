@@ -106,6 +106,14 @@ def _R_to_euler(R, order):
 _EULER = None
 
 
+def _phase(key, text="", **info):
+    """`__PHASE__` progress line for the TUI (spectra/progress.py, inlined:
+    this module is also loaded by file path)."""
+    if os.environ.get("SPECTRA_PHASES"):
+        print("__PHASE__" + json.dumps({"phase": key, "text": text, **info}, default=str),
+              flush=True)
+
+
 def pose_to_T(pose):
     """[x,y,z,rx,ry,rz] (mm, deg, _EULER convention) -> 4x4 (mm)."""
     T = np.eye(4)
@@ -165,8 +173,8 @@ class RobotIO:
     def __init__(self, ip):
         from fairino import Robot
         print(f"[robot] connecting to {ip} ...")
-        self.rpc = Robot.RPC(ip)
-        Robot.RPC.is_connect = True          # known CNDE bypass (see library notes)
+        from spectra import robot_link       # live state, own or shared (one-client stream)
+        self.rpc = robot_link.connect(ip, need_state=True, robot_module=Robot)
         self.rpc.RobotEnable(1)
         self.rpc.Mode(0)
         self._Robot = Robot
@@ -184,8 +192,22 @@ class RobotIO:
             return -1
 
     def get_joints(self):
-        err, j = _pair(self.rpc.GetActualJointPosDegree(0))
-        return list(j) if err == 0 and j is not None else None
+        """Joints (deg). XML-RPC first; that read fails now and then (e.g. right
+        after a mode switch), so it retries and then falls back to the live
+        state stream (robot_link only returns an RPC whose stream is live)."""
+        err = None
+        for i in range(3):
+            err, j = _pair(self.rpc.GetActualJointPosDegree(0))
+            if err == 0 and j is not None:
+                return list(j)
+            time.sleep(0.1 * (i + 1))
+        from spectra import robot_link
+        q = [float(v) for v in self.rpc.robot_state_pkg.jt_cur_pos]
+        if robot_link.state_age(self.rpc) < 0.5 and any(abs(v) > 1e-3 for v in q):
+            print(f"[robot] joint read failed (code {err}); using the state stream")
+            return q
+        print(f"[robot] joint read failed (code {err}) and no live state stream")
+        return None
 
     def get_tcp_pose(self):
         r = self.rpc.GetActualTCPPose(0)
@@ -203,8 +225,15 @@ class RobotIO:
     def forward_kin(self, joints):
         """NATIVE controller FK: joints(deg) -> [x,y,z,rx,ry,rz] of the flange.
         THIS is our only kinematic truth."""
-        err, pose = _pair(self.rpc.GetForwardKin(list(map(float, joints))))
-        return list(pose) if err == 0 and pose is not None else None
+        err = None
+        for i in range(3):
+            err, pose = _pair(self.rpc.GetForwardKin(list(map(float, joints))))
+            if err == 0 and pose is not None:
+                return list(pose)
+            time.sleep(0.1 * (i + 1))
+        print(f"[robot] GetForwardKin failed (code {err}) for joints "
+              f"{[round(float(v), 2) for v in joints]}")
+        return None
 
     def inverse_kin_near(self, flange, q_ref):
         """Joints (deg) reaching the flange pose with the solution NEAREST to
@@ -1318,6 +1347,9 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
         tsub.append({"name": name, "seconds": now - t_mark})
         t_mark = now
 
+    _phase("bootstrap", "finding the markers (bootstrap)",
+           steps=["bootstrap", "plan"] + ([] if cfg.get("_dry_run") else
+                                          ["prelude", "poses", "home"]) + ["done"])
     target = bootstrap(robot, cam, cfg, T_c2g, K, D)
     _lap("bootstrap (markers, target)")
     poses = generate_poses(target, cfg, robot, T_c2g, K, D)
@@ -1357,6 +1389,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     # sequential planning: IK continuity between neighbours, free roll within a
     # range, paths checked now, configuration changes through a pose above the
     # sample (see plan_sequence). Needs the validated guard for the path checks.
+    _phase("plan", f"planning {len(poses)} poses (IK + collision checks)", n=len(poses))
     poses = plan_sequence(poses, q_home, target, cfg, robot, T_c2g, K, D, guard)
     for i, wp in enumerate(poses, 1):
         if wp.get("planned"):
@@ -1387,6 +1420,9 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
             viz = PipelineViz(cfg, K, T_c2g=T_c2g, euler_order=_EULER)
             viz.start(target["centroid"])
             if viz.ready:
+                # live feed + detected ArUco + phase / capture cue, from now on
+                viz.attach_camera(cam, aruco=cfg.get("aruco"), D=D)
+                viz.set_state(phase="planning")
                 safe_mask = [ok for ok, _ in pose_checks] if pose_checks is not None else None
                 viz.show_pose_preview(poses, safe_mask=safe_mask)
                 phantom = validation_phantom_in_base(cfg, target)
@@ -1409,6 +1445,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
             print(f"[collision] unreachable target poses: {n_bad}/{len(poses)} "
                   "(they would be skipped at runtime; the paths between poses are also "
                   "checked during execution, with a detour via home if needed).")
+        _phase("done", f"preview: {len(poses)} poses planned, no motion", ok=True)
         print("\n[dry-run] no motion."
               + (" Rerun viewer open with the generated poses." if viz is not None else ""))
         return out_dir, 0
@@ -1440,7 +1477,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     #                    with the per-shot poses (also in metres).
     np.save(os.path.join(camparam_dir, "intrinsics.npy"), np.asarray(K, float))
     np.save(os.path.join(camparam_dir, "distortions.npy"), np.asarray(D, float).ravel())
-    with open(os.path.join(camparam_dir, "intrinsics_source.json"), "w") as f:
+    with open(os.path.join(camparam_dir, "intrinsics_source.json"), "w", encoding="utf-8") as f:
         json.dump(cfg.get("_intrinsics_source", {}), f, indent=2)
     cam2ee = np.asarray(T_c2g, float).copy()
     cam2ee[:3, 3] /= 1000.0
@@ -1450,6 +1487,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     # Phase 2 (live robot): keeps showing only the generated poses for 'viz.prelude_s'
     # seconds, then hands over to the execution loop (the robot appears
     # at the first real move, see reveal_robot() further below).
+    _phase("prelude", "showing the planned poses before moving")
     if viz is not None:
         viz.wait_prelude()
         viz.begin_robot_phase(cfg.get("robot", {}).get("ip", "192.168.58.2"))
@@ -1462,9 +1500,21 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     # thread, never blocks or stops the acquisition.
     live = LiveView.create(cam) if cfg["camera"].get("live_view") else None
 
+    _ph_state, _last_ph = {}, [None]
+
     def _live(**state):
+        _ph_state.update(state)
+        st = _ph_state
+        key = (st.get("pose"), st.get("phase"))
+        if st.get("phase") and key != _last_ph[0]:
+            _last_ph[0] = key
+            _phase("poses", f"pose {st.get('pose', '?')}/{st.get('total', '?')}: "
+                   f"{st['phase']}", k=st.get("pose"), n=st.get("total"),
+                   sub=st["phase"], saved=st.get("saved"))
         if live is not None:
             live.set(**state)
+        if viz is not None:
+            viz.set_state(**state)
 
     manifest = []
     _lap("pose planning + setup (collision, viz, camera parameters)")
@@ -1598,6 +1648,8 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
             continue
         n_saved += 1
         _live(saved=n_saved, phase="saved")
+        if viz is not None:
+            viz.log_capture(img, tag)
 
         # depth channel co-registered with color (same resolution/intrinsics),
         # 16-bit PNG in MILLIMETRES (0 = no measurement). Same instant, robot
@@ -1637,6 +1689,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
           tsub.append({"name": f"execution: {lay} ({exec_n[lay]} poses, servo included)",
                        "seconds": sec})
       # ---- end of acquisition: return to the start pose (bootstrap) ----
+      _phase("home", "returning to the start pose")
       if q_home is not None:
           safe, reasons = True, []
           if guard is not None:
@@ -1672,17 +1725,19 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
                              "seconds": sec})
         _lap("return to the start pose")
         manifest = finalize_dataset(out_dir, manifest)
-        with open(os.path.join(out_dir, "manifest.json"), "w") as f:
+        with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
         _lap("dataset check + checksums")
         try:      # not an image / pose: not in SHA256SUMS, not read by vision
-            with open(os.path.join(out_dir, "acquisition_timing.json"), "w") as f:
+            with open(os.path.join(out_dir, "acquisition_timing.json"), "w", encoding="utf-8") as f:
                 json.dump({"start": cfg.get("_t_main0", t_start), "end": time.time(),
                            "subphases": tsub}, f, indent=2)
         except Exception as exc:
             print(f"[timing] acquisition_timing.json not written: {exc}")
 
     n_saved = len(manifest)
+    _phase("done", f"{n_saved} image/pose pairs saved", ok=True, saved=n_saved,
+           out_dir=str(out_dir))
     print(f"\nDone. {n_saved} image/pose pairs in {out_dir}")
     return out_dir, n_saved
 
@@ -1704,7 +1759,7 @@ def _write_pose_txt(T_mm, path):
     vals = [x, y, z, rr_, pp, yy]
     if not all(math.isfinite(v) for v in vals):
         raise ValueError(f"non-finite pose: {vals}")
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(" ".join(f"{v:.6f}" for v in vals) + "\n")
 
 
@@ -1730,7 +1785,7 @@ def _save_image_pose_pair(img, img_path, T_flange_mm, pose_path):
 
 def _read_pose6(path):
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             v = [float(t) for t in f.read().split()]
     except (OSError, ValueError):
         return None
@@ -1808,7 +1863,7 @@ def finalize_dataset(out_dir, manifest):
         for p in (imgs[k], poses[k]):
             rel = os.path.relpath(p, out_dir).replace(os.sep, "/")
             lines.append(f"{_sha256(p)}  {rel}")
-    with open(os.path.join(out_dir, "SHA256SUMS"), "w", newline="\n") as f:
+    with open(os.path.join(out_dir, "SHA256SUMS"), "w", newline="\n", encoding="utf-8") as f:
         f.write("\n".join(lines) + ("\n" if lines else ""))
     print(f"[check] OK: {n_img} images == {n_pose} poses (indices 1:1); "
           f"checksum of {len(lines)} files in SHA256SUMS")

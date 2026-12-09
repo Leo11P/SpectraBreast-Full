@@ -488,7 +488,8 @@ def _write_rrd(path: Path, sample, v_cad, f_cad, T, rec_pts, acc, fixture, rec_c
                common, vmax, holes: Holes = None, fids=None) -> str:
     import rerun as rr
 
-    rec = rr.RecordingStream("spectra_validation", recording_id=f"{sample}_validation")
+    rec = rr.RecordingStream("SpectraBreast · validation", recording_id=f"{sample}_validation")
+    rec.send_recording_name(f"Validation · {sample} · vision vs ground truth")
     rec.save(path)
     rec.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
     rec.log("stl", rr.Mesh3D(vertex_positions=G.apply(T, v_cad), triangle_indices=f_cad,
