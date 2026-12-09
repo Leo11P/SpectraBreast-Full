@@ -40,7 +40,7 @@ from .align import (
     markers_best_fit_plane_rms_m,
     per_view_marker_corner_rmse_px,
 )
-from .backends.common import weighted_voxel_downsample
+from .backends.common import fuse_points, weighted_voxel_downsample
 from .backends.registry import load_backend, model_tag
 from .backends.types import RawReconstruction
 from .aruco import ArucoDetector, MarkerDetection, annotate_image
@@ -493,6 +493,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
     aligned_markers_in_output_frame: Dict[int, np.ndarray] = {}
     aruco_geometric_qc: Dict[str, Any] | None = None
     view_rejection_meta: Dict[str, Any] | None = None
+    backend_to_output_scale = 1.0
 
     # The backend frame is metric only if the backend says so (e.g. it
     # reconstructed on the robot poses with the calibrated K). Otherwise its
@@ -626,6 +627,9 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             s = aruco_alignment.sim3_scale
             R = aruco_alignment.rotation
             t = aruco_alignment.translation
+            # back-end units -> output units (the voxel of a later re-fusion)
+            backend_to_output_scale = float(s) * (
+                float(ba.scale_m_per_backend) if (ba is not None and ba.marker_corners_m) else 1.0)
 
             aligned_cloud = apply_similarity_to_points(backend_cloud_points, s, R, t)
             aligned_colors = backend_cloud_colors
@@ -741,11 +745,15 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             aligned_point_maps = aligned_point_maps[ki]
             aligned_poses = aligned_poses[ki]
             raw = _slice_raw_reconstruction(raw, ki)
-            aligned_cloud, aligned_colors, aligned_confidence = _fuse_point_maps_to_cloud(
-                aligned_point_maps,
-                raw.valid_masks,
-                raw.images_network_uint8,
-                raw.confidence_maps_network,
+            # the same fusion as the back-end (voxel, cap): with or without
+            # rejected views the cloud has the same density
+            vm = raw.valid_masks
+            aligned_cloud, aligned_colors, aligned_confidence = fuse_points(
+                [aligned_point_maps[vm].astype(np.float32)],
+                [raw.images_network_uint8[vm].astype(np.uint8)],
+                [raw.confidence_maps_network[vm].astype(np.float32)],
+                float(raw.voxel_size) * backend_to_output_scale,
+                int(raw.max_points) if raw.max_points > 0 else int(vm.sum()) + 1,
             )
             detections_per_view = [detections_per_view[int(i)] for i in ki]
             annotated_rgb_per_view = [annotated_rgb_per_view[int(i)] for i in ki]

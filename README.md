@@ -724,6 +724,28 @@ Recommended order: `verify` after changing intrinsics, hand-eye, Euler
 convention or marker size; `preview` to check the planned poses; then the
 acquisition.
 
+**What is on the flange** (`acquisition.end_effector.mount`): `gc1020c`,
+`probe`, `gc1020c+probe`, `realsense`, `realsense+probe`. It sets the geometry
+of the collision checks (end effector vs every link except `wrist3_link`, floor,
+sample cube) and what Rerun draws on the flange (`world/collision/`):
+
+| mount | geometry |
+| --- | --- |
+| `gc1020c` | `DATA/STLcomponenti/Connector + GC1020C.stl` |
+| `probe` | `Connector + probe.stl` (+ probe tip frame) |
+| `gc1020c+probe` | `Connector + probe + GC1020C.stl` (+ probe tip frame) |
+| `realsense` | the RealSense `camera_box` (no CAD), placed with its hand-eye |
+| `realsense+probe` | `camera_box` + `Connector + probe.stl` (provisional) |
+
+The STL are in the CAD assembly frame (mm); `cad_to_flange` places them on the
+flange (controller tool 0): the centre of the connector's flange face and the
+CAD directions of the flange Z and X axes. A mesh closer than `margin_mm` to a
+link counts as a collision. The camera of the mount must be
+`acquisition.camera.type`, and a mount without camera cannot acquire. When the
+camera hand-eye exists, the log compares it with the lens axis of the CAD
+(`[end_effector] camera CAD vs hand-eye ...`): a large offset means the
+connector is rotated on the flange with respect to `cad_to_flange.x_axis`.
+
 With the GC1020C a live camera window is open during the acquisition
 (`acquisition.camera.gc1020c.live_view`, on by default): current pose, phase
 (moving / centring / settling / shot / saved), images saved and the focus value.
@@ -744,7 +766,19 @@ its maximum. `q` / Esc quits, `r` resets the max.
 To check the plan before a full run: `uv run spectra acquire preview`
 (also `uv run spectra full --preview`). The robot is read but
 does not move, all the planned poses are shown in Rerun, nothing is saved and
-vision / registration do not start.
+vision / registration do not start. On the `plan` timeline of Rerun the robot,
+with what is on the flange, goes through the planned sequence (joint-space
+moves, like MoveJ): scrub it to look at the end effector against the arm, floor
+and sample; configurations in collision get a red point with the reason.
+
+Without the robot and the camera: `uv run spectra acquire preview --offline`.
+Same plan, collision checks and Rerun, with the URDF kinematics (closed-form IK,
+within 0.4 mm / 0.1 deg of the controller on T3_P1_R2) instead of the
+controller. The sample is placed by `acquisition.offline.target_mm` or, if null,
+where the optical axes of the latest acquisition meet; the robot starts with the
+camera `start_height_mm` above it. It needs the hand-eye and the intrinsics
+calibration files, not the camera SDK. The IK branch numbers are not the
+Fairino ones, so before a real run do the normal `preview` with the robot.
 
 With the GC1020C, if the camera disconnects during a run the acquisition waits
 for it (`acquisition.camera.gc1020c.reconnect_timeout_s`, 600 s by default) and
@@ -758,6 +792,7 @@ resumes at the same pose once it streams again. The RealSense is not covered.
 | `--ip` TEXT | `acquisition.robot.ip` | Robot controller IP |
 | `--no-viz` | off | Disable the Rerun viewer |
 | `--overwrite` | off | Replace an existing acquisition for the same sample |
+| `--offline` | off | `preview` only: no robot and no camera (URDF kinematics, `acquisition.offline`) |
 
 ArUco dictionary and marker edge length are read from `vision.aruco`. The
 Fairino SDK (`spectra/acquisition/fairino/`) and the FR5 URDF + meshes
@@ -1146,7 +1181,9 @@ calibration view to the last validation view.
      (k3 = 0 with only 2 radial coefficients).
 3. **Hand-eye:** `uv run spectra calibrate calibration calibrate` → `output/calibration/cam2gripper.txt`.
    Views with PnP reprojection error above `calibration.hand_eye.max_reproj_err_px`
-   are excluded; the per-view residuals flag rotational outliers.
+   are excluded; the per-view residuals flag rotational outliers. With
+   `calibration.hand_eye.refine: true` (default) the closed-form solution is refined
+   by minimizing the corner reprojection error over all kept views.
 4. **Validation:** `uv run spectra calibrate validation` (acquire ~20 NEW views, then
    validate). Only images and poses are written in `input/validation`; the
    intrinsics are the same as the calibration's, with a warning if they differ

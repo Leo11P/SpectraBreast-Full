@@ -113,6 +113,18 @@ SELF_PAIR_IGNORE = set()  # e.g. {("wrist1_link", "wrist3_link")}
 # Fairino controller Euler convention (for the TCP self-check): ZYX.
 EULER_ORDER = "ZYX"
 
+# --- End-effector bodies (acquisition.end_effector, end_effector.py) --------
+# None = only the camera box above (previous behaviour). Otherwise a list of
+# bodies on the flange (controller tool 0 frame): {"name", "kind": "mesh",
+# "vertices_m" [N,3], "faces" [M,3]} (CAD STL) or {"name", "kind": "camera_box"}
+# (the box above, placed with the camera hand-eye).
+TOOL_BODIES = None
+# A mesh body collides with a link when the meshes intersect OR are closer
+# than this distance (0 = intersection only).
+TOOL_MARGIN_MM = 3.0
+# Links a mesh body is never checked against (the flange it is bolted to).
+TOOL_IGNORE_LINKS = {"wrist3_link"}
+
 
 # ============================================================================
 # MATH UTILITIES
@@ -189,11 +201,12 @@ class FR5CollisionModel:
         self._load_link_geometries()
         self._build_camera_geometry()
         self._build_pair_lists()
+        self._build_tool_bodies()
 
         if verbose:
             print(f"[FR5CollisionModel] {len(self.links)} links loaded, "
-                  f"{len(self.self_pairs)} self-collision pairs, "
-                  f"camera vs {len(self.cam_link_targets)} links.")
+                  f"{len(self.self_pairs)} self-collision pairs, end effector: "
+                  + ", ".join(f"{b['name']} vs {len(b['targets'])} links" for b in self.tool_bodies))
 
     # ---------------------------------------------------------------- URDF
     def _parse_urdf(self):
@@ -262,7 +275,8 @@ class FR5CollisionModel:
     def _build_camera_geometry(self):
         """Camera+adapter box as an fcl.Box, exactly replicating the
         HandEyePipeline.py geometry (extended towards the flange, inflated by the
-        margin). Everything converted to metres."""
+        margin). Everything converted to metres. Used when TOOL_BODIES is None
+        or contains a "camera_box" body."""
         self.T_cam2gripper = T_CAM2GRIPPER_MM.copy()
         self.T_cam2gripper[:3, 3] /= 1000.0   # mm -> m
         # flange(wrist3) -> TCP (tool configured on the controller). Identity if
@@ -308,6 +322,55 @@ class FR5CollisionModel:
 
         self.cam_link_targets = [n for n in self.links
                                  if n in self.fcl_link and n not in CAM_IGNORE_LINKS]
+
+    def _build_tool_bodies(self):
+        """self.tool_bodies: what is on the flange, each with its FCL object,
+        the links it is checked against, the points for the floor check and
+        its pose relative to the flange (``local``, metres)."""
+        self.tool_bodies = []
+        specs = TOOL_BODIES if TOOL_BODIES is not None else [{"name": "camera_box", "kind": "camera_box"}]
+        margin = max(0.0, float(TOOL_MARGIN_MM)) / 1000.0
+        for b in specs:
+            if b["kind"] == "camera_box":
+                self.tool_bodies.append({
+                    "name": b.get("name", "camera_box"), "kind": "camera_box", "obj": self.fcl_cam,
+                    "targets": list(self.cam_link_targets), "margin_m": 0.0,   # margin is in the box
+                    "points_local": self._cam_corners_local[:3].T.copy(),      # camera frame
+                })
+                continue
+            V = np.asarray(b["vertices_m"], np.float64)
+            F = np.asarray(b["faces"], np.int64)
+            m = fcl.BVHModel()
+            m.beginModel(len(V), len(F))
+            m.addSubModel(V, F)
+            m.endModel()
+            self.tool_bodies.append({
+                "name": b["name"], "kind": "mesh", "obj": fcl.CollisionObject(m, fcl.Transform()),
+                "targets": [n for n in self.links if n in self.fcl_link and n not in TOOL_IGNORE_LINKS],
+                "margin_m": margin, "points_local": V, "vertices_m": V, "faces": F,
+            })
+        self.fcl_cam_body = next((b for b in self.tool_bodies if b["kind"] == "camera_box"), None)
+
+    def tool_body_pose_in_flange(self, body):
+        """Pose (4x4, metres) of a tool body's own frame in wrist3_link: the
+        flange (T_flange2tcp) for the meshes, the camera (hand-eye) for the box.
+        ``points_local`` and the FCL geometry are expressed in that frame
+        (the box: centred, see tool_bodies_in_flange)."""
+        if body["kind"] == "camera_box":
+            return self.camera_pose_in_flange()
+        return self.T_flange2tcp.copy()
+
+    def tool_bodies_in_flange(self):
+        """For Rerun: [(name, kind, T_in_wrist3 4x4 m, geometry)] with geometry =
+        half extents (box, T = box centre) or (vertices_m, faces) (mesh, T = flange)."""
+        out = []
+        for b in self.tool_bodies:
+            if b["kind"] == "camera_box":
+                T, half = self.camera_box_in_flange()
+                out.append((b["name"], "box", T, half))
+            else:
+                out.append((b["name"], "mesh", self.tool_body_pose_in_flange(b), (b["vertices_m"], b["faces"])))
+        return out
 
     def camera_pose_in_flange(self):
         """T_camera_optical in the wrist3_link frame (metres)."""
@@ -387,6 +450,11 @@ class FR5CollisionModel:
         T_cam2base = Tl["wrist3_link"] @ self.T_flange2tcp @ self.T_cam2gripper
         Tcb = T_cam2base @ _T(self._cam_center_local, np.eye(3))
         self.fcl_cam.setTransform(fcl.Transform(Tcb[:3, :3].copy(), Tcb[:3, 3].copy()))
+        T_flange2base = Tl["wrist3_link"] @ self.T_flange2tcp
+        for b in self.tool_bodies:
+            if b["kind"] == "mesh":
+                b["obj"].setTransform(fcl.Transform(T_flange2base[:3, :3].copy(),
+                                                    T_flange2base[:3, 3].copy()))
 
         req = fcl.CollisionRequest(num_max_contacts=8, enable_contact=True)
 
@@ -398,13 +466,22 @@ class FR5CollisionModel:
                 depth = max((c.penetration_depth for c in res.contacts), default=0.0)
                 self_col.append((a, b, depth * 1000.0))
 
-        # 2) camera vs links
+        # 2) end effector (camera box / CAD meshes) vs links: intersection, or
+        #    closer than the margin for the meshes (negative = clearance in mm)
         cam_col = []
-        for name in self.cam_link_targets:
-            res = fcl.CollisionResult()
-            if fcl.collide(self.fcl_cam, self.fcl_link[name], req, res) and res.is_collision:
-                depth = max((c.penetration_depth for c in res.contacts), default=0.0)
-                cam_col.append((name, depth * 1000.0))
+        dreq = fcl.DistanceRequest()
+        for b in self.tool_bodies:
+            label = "" if b["kind"] == "camera_box" and TOOL_BODIES is None else f"{b['name']}/"
+            for name in b["targets"]:
+                res = fcl.CollisionResult()
+                if fcl.collide(b["obj"], self.fcl_link[name], req, res) and res.is_collision:
+                    depth = max((c.penetration_depth for c in res.contacts), default=0.0)
+                    cam_col.append((f"{label}{name}", depth * 1000.0))
+                elif b["margin_m"] > 0:
+                    dres = fcl.DistanceResult()
+                    d = fcl.distance(b["obj"], self.fcl_link[name], dreq, dres)
+                    if d < b["margin_m"]:
+                        cam_col.append((f"{label}{name}", -d * 1000.0))
 
         # 3) floor constraint (analytic, min z of vertices / corners)
         floor = []
@@ -417,10 +494,12 @@ class FR5CollisionModel:
             thr = FLOOR_PER_LINK_MM.get(name, MIN_Z_MM)
             if zmin < thr:
                 floor.append((name, zmin))
-        cam_corners_base = (T_cam2base @ self._cam_corners_local)[:3, :].T
-        cam_zmin = cam_corners_base[:, 2].min() * 1000.0
-        if cam_zmin < MIN_Z_MM:
-            floor.append(("camera", cam_zmin))
+        for b in self.tool_bodies:
+            T_b = T_cam2base if b["kind"] == "camera_box" else T_flange2base
+            zmin = ((b["points_local"] @ T_b[2, :3]) + T_b[2, 3]).min() * 1000.0
+            if zmin < MIN_Z_MM:
+                floor.append(("camera" if b["kind"] == "camera_box" and TOOL_BODIES is None
+                              else b["name"], zmin))
 
         # 4) joint limits
         lim = []
@@ -434,9 +513,11 @@ class FR5CollisionModel:
                     lim.append((j["name"], math.degrees(val), math.degrees(j["lower"]), math.degrees(j["upper"])))
 
         is_safe = not (self_col or cam_col or floor or lim)
+        # camera_collisions: every end-effector body ("<body>/<link>" when the
+        # end effector is configured), kept under its old name for the callers
         return dict(is_safe=is_safe, self_collisions=self_col,
-                    camera_collisions=cam_col, floor_violations=floor,
-                    limit_violations=lim)
+                    camera_collisions=cam_col, tool_collisions=cam_col,
+                    floor_violations=floor, limit_violations=lim)
 
     # ----------------------------------------------------- self-check TCP
     def validate_tcp(self, joints_deg, tcp_pose_mm_deg, tol_mm=3.0, tol_deg=1.0,
@@ -499,7 +580,8 @@ def format_report(res):
     for a, b, d in res["self_collisions"]:
         lines.append(f"  self-collision: {a} <-> {b}  (penetration {d:.1f} mm)")
     for name, d in res["camera_collisions"]:
-        lines.append(f"  camera <-> {name}  (penetration {d:.1f} mm)")
+        what = f"penetration {d:.1f} mm" if d >= 0 else f"clearance {-d:.1f} mm < margin"
+        lines.append(f"  end effector <-> {name}  ({what})")
     for name, z in res["floor_violations"]:
         lines.append(f"  height: {name} at z={z:.1f} mm (< {MIN_Z_MM:.0f} mm)")
     for jn, val, lo, hi in res["limit_violations"]:

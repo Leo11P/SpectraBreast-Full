@@ -130,6 +130,102 @@ BACKENDS: dict[str, BackendSpec] = {
         uv_extras=("colmap",),
         venv=".venv-colmap",
     ),
+    # External MVS on COLMAP's sparse model (external_mvs.py): the Python side
+    # runs in the COLMAP environment, the programs come from bash Setup_mvs.sh
+    # (ACMM / ACMMP built with CUDA, OpenMVS from conda-forge in .mamba-mvs).
+    "acmm": BackendSpec(
+        name="acmm",
+        module="spectra.vision.backends.acmm_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("pycolmap", "PIL"),
+        install_hint="bash Setup_env.sh colmap && bash Setup_mvs.sh acmm",
+        uv_extras=("colmap",),
+        venv=".venv-colmap",
+    ),
+    "acmmp": BackendSpec(
+        name="acmmp",
+        module="spectra.vision.backends.acmmp_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("pycolmap", "PIL"),
+        install_hint="bash Setup_env.sh colmap && bash Setup_mvs.sh acmmp",
+        uv_extras=("colmap",),
+        venv=".venv-colmap",
+    ),
+    "openmvs": BackendSpec(
+        name="openmvs",
+        module="spectra.vision.backends.openmvs_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("pycolmap", "PIL"),
+        install_hint="bash Setup_env.sh colmap && bash Setup_mvs.sh openmvs",
+        uv_extras=("colmap",),
+        venv=".venv-colmap",
+    ),    # Learned MVS on COLMAP's sparse model (learned_mvs.py), in the COLMAP env.
+    "geomvsnet": BackendSpec(
+        name="geomvsnet",
+        module="spectra.vision.backends.geomvsnet_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("pycolmap", "PIL", "torch"),
+        install_hint="bash Setup_extra_models.sh learned",
+        uv_extras=("colmap",),
+        venv=".venv-colmap",
+    ),
+    "mvsformerpp": BackendSpec(
+        name="mvsformerpp",
+        module="spectra.vision.backends.mvsformerpp_backend",
+        variant_key="conditioning",
+        default_variant="none",
+        requires=("pycolmap", "PIL", "torch", "einops"),
+        install_hint="bash Setup_extra_models.sh learned (+ checkpoint by hand)",
+        uv_extras=("colmap",),
+        venv=".venv-colmap",
+    ),
+    # DUSt3R-family multi-view networks (multiview3r.py) in MASt3R's env, each
+    # with its own dust3r copy first on sys.path (never in one process with mast3r).
+    "must3r": BackendSpec(
+        name="must3r",
+        module="spectra.vision.backends.must3r_backend",
+        variant_key="conditioning",
+        default_variant="k",
+        requires=("torch", "PIL", "roma"),
+        install_hint="bash Setup_extra_models.sh must3r",
+        uv_extras=("mast3r",),
+        venv=".venv",
+    ),
+    "cut3r": BackendSpec(
+        name="cut3r",
+        module="spectra.vision.backends.cut3r_backend",
+        variant_key="conditioning",
+        default_variant="k",
+        requires=("torch", "PIL", "transformers", "accelerate"),
+        install_hint="bash Setup_extra_models.sh cut3r",
+        uv_extras=("mast3r",),
+        venv=".venv",
+    ),
+    "fast3r": BackendSpec(
+        name="fast3r",
+        module="spectra.vision.backends.fast3r_backend",
+        variant_key="conditioning",
+        default_variant="k",
+        requires=("torch", "PIL", "omegaconf", "lightning_utilities"),
+        install_hint="bash Setup_extra_models.sh fast3r",
+        uv_extras=("mast3r",),
+        venv=".venv",
+    ),
+    # Monocular metric depth per view + ArUco scale + robot poses (moge3_backend.py).
+    "moge3": BackendSpec(
+        name="moge3",
+        module="spectra.vision.backends.moge3_backend",
+        variant_key="conditioning",
+        default_variant="kpose",
+        requires=("torch", "PIL", "moge"),
+        install_hint="bash Setup_extra_models.sh moge3",
+        uv_extras=("pi3",),
+        venv=".venv-pi3",
+    ),
 }
 
 
@@ -165,6 +261,9 @@ def model_tag(vision: Any) -> str:
             value = _get(section, key) or default
             if value and str(value).lower() != "none":
                 tag += f"-{value}"
+    run_tag = _get(vision, "run_tag")
+    if run_tag and str(run_tag).lower() != "none":
+        tag += f"-{run_tag}"
     return str(tag).strip().lower().replace(" ", "_").replace("/", "_")
 
 

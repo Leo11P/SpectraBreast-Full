@@ -549,6 +549,7 @@ def assemble_feedforward(
         variant=variant,
         metric_frame=bool(metric_frame),
         voxel_size=voxel,
+        max_points=int(max_points),
         confidence_percentile=float(confidence_percentile),
         alignment_info=info,
     )

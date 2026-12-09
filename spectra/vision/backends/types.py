@@ -87,6 +87,10 @@ class RawReconstruction:
     #: voxel (in the back-end frame) the back-end fused with: the pipeline
     #: re-fuses with the same one after the ArUco BA. 0 = no voxel fusion.
     voxel_size: float = 0.0
+    #: cap on the fused cloud the back-end applied (the most confident points
+    #: kept): the pipeline re-fuses with the same one after view rejection.
+    #: 0 = no cap.
+    max_points: int = 0
     #: percentile for the confidence colour map (Rerun): depends on the scale
     #: of the model's confidence.
     confidence_percentile: float = 99.0

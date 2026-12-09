@@ -308,9 +308,10 @@ def _camera_sdk(acquisition: Optional[dict]) -> tuple[str, str]:
     return cam_cfg["type"], cameras.sdk_module(cam_cfg)
 
 
-def _require_acquisition_packages(acquisition: Optional[dict]) -> None:
+def _require_acquisition_packages(acquisition: Optional[dict], camera: bool = True) -> None:
+    """camera=False (offline preview): no camera SDK needed."""
     kind, sdk = _camera_sdk(acquisition)
-    missing = _missing((sdk, "fcl", "trimesh"))
+    missing = _missing(((sdk,) if camera else ()) + ("fcl", "trimesh"))
     if missing:
         print(f"[red]The acquisition with the {kind} camera needs {missing}.[/red] "
               "Install them on the robot PC:  uv sync --extra acquisition"
@@ -597,6 +598,9 @@ def acquire_cmd(
     no_viz: bool = typer.Option(False, "--no-viz", help="Disable the Rerun viewer."),
     overwrite: bool = typer.Option(False, "--overwrite",
                                     help="Replace an existing acquisition for the same sample."),
+    offline: bool = typer.Option(False, "--offline",
+                                 help="preview only: no robot and no camera (URDF kinematics, "
+                                      "sample placed by acquisition.offline)."),
 ) -> None:
     """Robotic acquisition only, on this PC (nothing is sent to Mufasa).
     `uv run spectra full` chains vision + registration after it."""
@@ -610,8 +614,10 @@ def acquire_cmd(
     if len(set(names)) > 1:
         _fail(f"Two different modes: `{what}` and --mode {mode}. Give only one.",
               f"uv run spectra acquire {names[0]}")
+    if offline and (names[0] if names else "run") != "preview":
+        _fail("--offline works only with preview.", "uv run spectra acquire preview --offline")
     _run_acquire(config, names[0] if names else "run", sample=sample, ip=ip,
-                 no_viz=no_viz, overwrite=overwrite)
+                 no_viz=no_viz, overwrite=overwrite, offline=offline)
 
 
 def _run_acquire(
@@ -622,16 +628,18 @@ def _run_acquire(
     ip: Optional[str] = None,
     no_viz: bool = False,
     overwrite: bool = False,
+    offline: bool = False,
 ):
     """acquire.run(): returns the number of saved image/pose pairs of a real
     acquisition. The module is loaded by path (flat sibling imports, robot SDK
     in that folder); it imports no torch / reconstruction model."""
     with open(config, encoding="utf-8") as f:
-        _require_acquisition_packages((yaml.safe_load(f) or {}).get("acquisition"))
+        _require_acquisition_packages((yaml.safe_load(f) or {}).get("acquisition"),
+                                      camera=not offline)
     module, _ = _load_script("acquire")
     try:
         return module.run(config, mode, sample=sample, ip=ip, no_viz=no_viz,
-                          overwrite=overwrite)
+                          overwrite=overwrite, offline=offline)
     except SystemExit as exc:            # acquire.py reports errors as SystemExit(msg)
         if exc.code not in (None, 0):
             print(f"[red]{escape(str(exc))}[/red]")
