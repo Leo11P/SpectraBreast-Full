@@ -69,6 +69,7 @@ class SpectraTUI(App):
         Binding("o", "open_results", "Results→Rerun"),
         Binding("p", "preview_poses", "Preview poses"),
         Binding("v", "viewer", "Viewer"),
+        Binding("ctrl+l", "live_camera", "Live cam"),
         Binding("x", "stop_cmd", "Stop cmd"),
         Binding("ctrl+s", "snapshot", "Snapshot"),
         Binding("ctrl+w", "webui", "Robot web UI", show=False),
@@ -97,6 +98,7 @@ class SpectraTUI(App):
                      "mufasa": ("off", "", 0.0)}
         self._starting = False
         self._cmd_owns_robot = False
+        self._cmd_has_camera = False
         self._stale: set[str] = set()
         self._history: list[tuple[str, Text]] = []
         self._cfg_dirty = False
@@ -384,9 +386,12 @@ class SpectraTUI(App):
             self._pill("#p-camera", lv, f"{theme.dot(lv)} CAMERA {fps:g} fps{ar}",
                        f"camera {cip} streaming in the live viewer, frame age "
                        f"{vs.get('cam_age_s')} s")
-        elif cam == "paused" or self.viewer.camera_paused:
+        elif self._cmd_has_camera:
             self._pill("#p-camera", "warn", f"{theme.dot('warn')} CAMERA ⇄ used by the command",
                        "the live view gave the camera to the running command")
+        elif not self.viewer.live_camera and clvl == "ok":
+            self._pill("#p-camera", "ok", f"{theme.dot('ok')} CAMERA free",
+                       f"camera {cip} answers; not held by the TUI · ctrl+l shows it live in Rerun")
         else:
             short = {"ok": "answers (not streaming)", "warn": "no answer",
                      "err": "no network"}.get(clvl, "…")
@@ -621,6 +626,7 @@ class SpectraTUI(App):
         rc = None
         try:
             if camera:
+                self._cmd_has_camera = True
                 r = await self.viewer.pause_camera()
                 if not r.get("ok"):
                     self.log_line(f"✘ the live viewer did not release the camera: {r.get('msg')}",
@@ -644,9 +650,11 @@ class SpectraTUI(App):
             self._starting = False
             self._cmd_owns_robot = False
             if camera:
+                self._cmd_has_camera = False
                 r = await self.viewer.resume_camera()
                 if r.get("ok"):
-                    self.log_line("⇄ camera back to the live view", MUTED, "cmd")
+                    self.log_line("⇄ camera back to the live view" if self.viewer.live_camera
+                                  else f"⇄ {r.get('msg')}", MUTED, "cmd")
             ok = rc == 0
             dt = time.time() - (self.runner.t0 or time.time())
             self.log_line(f"{'✔' if ok else '✘'} {title}: exit {rc} ({dt:.0f}s)",
@@ -979,6 +987,23 @@ class SpectraTUI(App):
                 await asyncio.sleep(0.5)
             self.viewer.start()
         self.run_worker(restart(), group="viewer")
+
+    def action_live_camera(self) -> None:
+        """ctrl+l: stream the camera into Rerun (the TUI then holds it) or leave it free."""
+        on = not self.viewer.live_camera
+        self.viewer.live_camera = on
+
+        async def go():
+            if self._cmd_has_camera:            # applied when the command gives it back
+                self.notify(f"live camera {'on' if on else 'off'} after the running command")
+                return
+            r = await (self.viewer.resume_camera() if on else self.viewer.pause_camera())
+            ok = r.get("ok")
+            self.log_line(f"live camera {'ON: the TUI holds the camera' if on else 'OFF: camera free'}"
+                          + ("" if ok else f" — {r.get('msg')}"),
+                          MUTED if ok else ERR, "viewer")
+            self._render_pills()
+        self.run_worker(go(), group="viewer")
 
     def action_cell_layout(self) -> None:
         async def go():

@@ -259,6 +259,15 @@ class RealSenseCamera:
 # -----------------------------------------------------------------------------
 #  Prosilica GC1020C (Allied Vision, GigE Vision) through Vimba X
 # -----------------------------------------------------------------------------
+def _is_simulated(cam) -> bool:
+    """True for a virtual camera of Vimba X's Camera Simulator transport layer."""
+    try:
+        text = f"{cam.get_model()} {cam.get_name()} {cam.get_interface().get_name()}"
+    except Exception:
+        return False
+    return "simulator" in text.lower()
+
+
 class VimbaCamera:
     """Prosilica GC1020C through Allied Vision Vimba X (vmbpy). The camera
     streams continuously into a callback that keeps the newest complete frame,
@@ -350,6 +359,10 @@ class VimbaCamera:
             except self._v.VmbCameraError:
                 raise SystemExit(f"[gc1020c] camera {ident!r} not found (Vimba X sees: {seen}). "
                                  "Use its IP or the ID shown by Vimba X Viewer.") from None
+        # Vimba X 2026 installs a Camera Simulator transport layer with a few
+        # virtual cameras: never pick those as "the only camera".
+        cams = [c for c in cams if not _is_simulated(c)]
+        seen = ", ".join(f"{c.get_id()} ({c.get_model()})" for c in cams) or "none"
         if len(cams) == 1:
             return cams[0]
         if cams:
