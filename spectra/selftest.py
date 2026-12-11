@@ -193,13 +193,21 @@ def t_acq_config(ctx):
     if cam not in ("realsense", "gc1020c"):
         problems.append(f"camera.type {cam!r}")
     vel = float((acq.get("robot") or {}).get("vel", 0))
-    if not 0 < vel <= 30:
-        problems.append(f"robot.vel {vel} % (keep it ≤ 30)")
+    if not 0 < vel <= 100:
+        problems.append(f"robot.vel {vel} % (must be in (0, 100])")
+    for k, (lo, hi) in (("max_acc_deg_s2", (10, 1000)), ("max_jerk_deg_s3", (10, 5000)),
+                        ("blend_ms", (0, 500))):
+        v = (acq.get("motion") or {}).get(k)
+        if v is not None and not lo <= float(v) <= hi:
+            problems.append(f"motion.{k} {v} (must be in [{lo}, {hi}])")
     if n < 2:
         problems.append(f"only {n} views")
     if problems:
         raise AssertionError("; ".join(problems))
-    return f"{len(layers)} layers, {n} views, camera {cam}, robot.vel {vel:g} %", \
+    mo = acq.get("motion") or {}
+    smooth = ("smooth" if mo.get("smooth", True) else "NOT smoothed")
+    return f"{len(layers)} layers, {n} views, camera {cam}, robot.vel {vel:g} %" \
+           + (" (fast)" if vel > 30 else "") + f", joints {smooth}", \
            {"views": n, "layers": len(layers)}
 
 

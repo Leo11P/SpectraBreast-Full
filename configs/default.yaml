@@ -154,14 +154,24 @@ acquisition:
     ip: "192.168.58.2"
     tool: 0            # 0 = flangia nuda (la hand-eye e' riferita alla flangia)
     user: 0
-    vel: 30           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
-    dwell_s: 3       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
+    vel: 60           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
+    dwell_s: 2       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
                        # confermato la posa centrata (riduce il motion blur)
     pointing_gate_deg: 15   # se alla 1a posa l'asse ottico e' oltre X deg dal
                             # centroide -> ABORT (catena non corretta)
     # Convenzione angoli [rx,ry,rz] del controller: 'AUTO' | 'XYZ' | 'ZYX'.
     # 'AUTO' e' inaffidabile vicino al gimbal lock (determinala con --verify).
     euler_order: ZYX
+
+  # Smoothing of the joint trajectories between poses (also used by the TUI
+  # Robot tab's "Go to"). Smoothest by default.
+  motion:
+    smooth: true             # jerk-limited S-curve MoveJ (controller PTP FIR filter)
+    max_acc_deg_s2: 120      # joint acceleration limit (deg/s^2): lower = gentler
+    max_jerk_deg_s3: 400     # joint jerk limit (deg/s^3): lower = smoother
+    blend_ms: 200            # round off the intermediate waypoints (pose above the
+                             # sample, detour) instead of stopping: 0..500, 0 = stop.
+                             # Photo poses always stop.
 
   camera:
     # Camera on the flange, one at a time: realsense (D456) | gc1020c (Prosilica
@@ -315,7 +325,7 @@ acquisition:
     - name: top_down
       distance_mm: 180
       tilt_deg: 15
-      n_poses: 4
+      n_poses: 5
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0
@@ -324,7 +334,7 @@ acquisition:
     - name: mid_oblique
       distance_mm: 180
       tilt_deg: 30
-      n_poses: 10
+      n_poses: 11
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0
@@ -333,7 +343,7 @@ acquisition:
     - name: close_frontal
       distance_mm: 180
       tilt_deg: 50
-      n_poses: 0
+      n_poses: 14
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0

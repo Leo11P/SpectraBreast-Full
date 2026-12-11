@@ -246,14 +246,16 @@ class RobotIO:
         return self.rpc.MoveCart(list(map(float, desc_pose)), int(tool), int(user),
                                  vel=float(vel))
 
-    def move_j(self, joint_pos, tool, user, vel, desc_pose=None):
+    def move_j(self, joint_pos, tool, user, vel, desc_pose=None, blend_ms=0.0):
         """PTP in joint space: no Cartesian straight-line constraint, so it
         does not run into the wrist singularities that stop MoveCart/MoveL along
         the intermediate path. 'desc_pose' is informative only for the controller
-        (default [0]*6 if not given, MoveJ recomputes it from the joints anyway)."""
+        (default [0]*6 if not given, MoveJ recomputes it from the joints anyway).
+        blend_ms > 0: NON-blocking, the next MoveJ is joined to this one without
+        stopping (only for intermediate waypoints: the pose of a photo stops)."""
         dp = list(map(float, desc_pose)) if desc_pose is not None else [0.0] * 6
         return self.rpc.MoveJ(list(map(float, joint_pos)), int(tool), int(user),
-                              desc_pos=dp, vel=float(vel))
+                              desc_pos=dp, vel=float(vel), blendT=_blend_t(blend_ms))
 
     def move_l(self, desc_pose, tool, user, vel):
         return self.rpc.MoveL(list(map(float, desc_pose)), int(tool), int(user),
@@ -262,6 +264,68 @@ class RobotIO:
     def close(self):
         try:
             self.rpc.CloseRPC()
+        except Exception:
+            pass
+
+
+# -----------------------------------------------------------------------------
+#  Smoothing of the joint trajectories (acquisition.motion)
+# -----------------------------------------------------------------------------
+#: smoothest by default; every key can be set in acquisition.motion (default.yaml,
+#: TUI Acquisition settings) and the TUI Robot tab's Go to uses the same values.
+#:  smooth          : jerk-limited S-curve profile of every MoveJ (controller
+#:                    PTP FIR filter, PtpFIRPlanningStart): no acceleration steps
+#:  max_acc_deg_s2  : joint acceleration limit of that profile (deg/s^2), lower = gentler
+#:  max_jerk_deg_s3 : joint jerk limit (deg/s^3), lower = smoother starts and stops
+#:  blend_ms        : intermediate waypoints (the pose above the sample, the detour
+#:                    via home) are rounded off over this time instead of stopping
+#:                    there (MoveJ blendT, 0..500 ms, 0 = stop). The arm always
+#:                    stops at a photo pose. The rounding leaves the checked straight
+#:                    joint path near the waypoint by roughly speed x blend / 4.
+MOTION_DEFAULTS = {"smooth": True, "max_acc_deg_s2": 120.0, "max_jerk_deg_s3": 400.0,
+                   "blend_ms": 200.0}
+MOTION_LIMITS = {"max_acc_deg_s2": (10.0, 1000.0), "max_jerk_deg_s3": (10.0, 5000.0),
+                 "blend_ms": (0.0, 500.0)}
+
+
+def motion_cfg(cfg) -> dict:
+    """acquisition.motion merged on MOTION_DEFAULTS, clamped to MOTION_LIMITS.
+    cfg: the acquisition section (or any dict with a 'motion' key)."""
+    m = dict(MOTION_DEFAULTS)
+    m.update({k: v for k, v in ((cfg or {}).get("motion") or {}).items()
+              if k in MOTION_DEFAULTS and v is not None})
+    m["smooth"] = bool(m["smooth"])
+    for k, (lo, hi) in MOTION_LIMITS.items():
+        m[k] = min(max(float(m[k]), lo), hi)
+    return m
+
+
+def _blend_t(blend_ms) -> float:
+    b = float(blend_ms or 0.0)
+    return min(b, 500.0) if b > 0 else -1.0
+
+
+def smoothing_on(rpc, m, waypoints: bool = True) -> str:
+    """Turns the jerk-limited PTP profile on (m = motion_cfg). Returns a one-line
+    report; a controller that refuses it just leaves the usual profile."""
+    if not m.get("smooth"):
+        return "joint smoothing off (acquisition.motion.smooth: false)"
+    try:
+        rc = rpc.PtpFIRPlanningStart(float(m["max_acc_deg_s2"]), float(m["max_jerk_deg_s3"]))
+        rc = rc[0] if isinstance(rc, (list, tuple)) else rc
+    except Exception as e:
+        return f"joint smoothing NOT available ({type(e).__name__}: {e}): usual profile"
+    if rc != 0:
+        return f"joint smoothing refused by the controller (code {rc}): usual profile"
+    return (f"joint smoothing on: acc <= {m['max_acc_deg_s2']:g} deg/s2, "
+            f"jerk <= {m['max_jerk_deg_s3']:g} deg/s3"
+            + (f", waypoints blended {m['blend_ms']:g} ms" if waypoints else ""))
+
+
+def smoothing_off(rpc, m) -> None:
+    if m.get("smooth"):
+        try:
+            rpc.PtpFIRPlanningEnd()
         except Exception:
             pass
 
@@ -1496,6 +1560,10 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     if guard is not None:
         guard.enable_native_backstop()
 
+    # smooth joint trajectories (jerk-limited MoveJ profile), off again at the end
+    motion = motion_cfg(cfg)
+    print(f"[motion] {smoothing_on(robot.rpc, motion)}")
+
     # live camera window (acquisition.camera.gc1020c.live_view): runs in its own
     # thread, never blocks or stops the acquisition.
     live = LiveView.create(cam) if cfg["camera"].get("live_view") else None
@@ -1580,8 +1648,11 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
         err = 0
         for k, q_wp in enumerate(wps_move):
             # desc_pose (informative) only for the FINAL waypoint = target pose
-            dp = wp["flange"] if k == len(wps_move) - 1 else None
-            err = robot.move_j(q_wp, tool, user, vel, desc_pose=dp)
+            last = k == len(wps_move) - 1
+            dp = wp["flange"] if last else None
+            # intermediate waypoints are blended (no stop), the photo pose stops
+            err = robot.move_j(q_wp, tool, user, vel, desc_pose=dp,
+                               blend_ms=0.0 if last else motion["blend_ms"])
             if err != 0:
                 break
         if err != 0:
@@ -1703,13 +1774,15 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
                                  _via_configs(target, cfg, robot, T_c2g, guard, None), guard)
               if route is not None:
                   print("\n[home] returning to the start pose through a pose above the sample")
-                  if robot.move_j(route[0], tool, user, vel) == 0:
+                  if robot.move_j(route[0], tool, user, vel,
+                                  blend_ms=motion["blend_ms"]) == 0:
                       robot.move_j(q_home, tool, user, vel)
               else:
                   print(f"\n[home] return to the start pose NOT safe "
                         f"({'; '.join(reasons)}), not even through a pose above the "
                         "sample; leaving the robot where it is.")
     finally:
+        smoothing_off(robot.rpc, motion)
         if live is not None:
             live.stop()
         # Phase 3: robot hidden, all acquired poses + target cube remain.

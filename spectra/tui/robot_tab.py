@@ -15,9 +15,10 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Input, Label, OptionList, Select, Static
+from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
+from . import schema
 from .theme import ACC, ERR, MUTED, OK, WARN
 from .widgets import card
 
@@ -228,19 +229,38 @@ class RobotTab(Horizontal):
                 yield OptionList(id="poses")
                 with Horizontal(classes="row"):
                     yield Input("", placeholder="name", id="pose-name", compact=True)
-                    yield Button("Save here", id="pose-save", compact=True)
+                    yield Button("Save new", id="pose-new", variant="success", compact=True,
+                                 tooltip="adds the current pose as a NEW entry (typed name, or "
+                                         "<name>_2 … if taken): never replaces one")
+                    yield Button("Save here", id="pose-save", compact=True,
+                                 tooltip="saves the current pose under the typed name "
+                                         "(asks before replacing an existing one)")
                     yield Button("Go to", id="pose-go", variant="warning",
                                  tooltip="plans a MoveJ at 10 %, collision-checked, then asks",
                                  compact=True, classes="motion")
                     yield Button("Rename", id="pose-ren", compact=True,
                                  tooltip="gives the highlighted pose the name typed on the left")
                     yield Button("Delete", id="pose-del", compact=True)
+                # the acquisition's joint smoothing (acquisition.motion), shared with
+                # the Run tab: Go to moves with it
+                with Horizontal(classes="row", id="mv-row"):
+                    yield Checkbox("smooth", value=True, id="mv-smooth", compact=True,
+                                   tooltip="jerk-limited joint trajectory for Go to "
+                                           "(acquisition.motion.smooth, as in the acquisition)")
+                    yield Label("acc °/s²", classes="mv-lab")
+                    yield Input("", id="mv-acc", compact=True, restrict=r"[0-9.]*",
+                                tooltip="acquisition.motion.max_acc_deg_s2 — lower = gentler")
+                    yield Label("jerk °/s³", classes="mv-lab")
+                    yield Input("", id="mv-jerk", compact=True, restrict=r"[0-9.]*",
+                                tooltip="acquisition.motion.max_jerk_deg_s3 — lower = smoother")
+                    yield Static("", id="mv-state", classes="spacer")
         with VerticalScroll(id="robot-right"):
             yield card(JogPad(id="jogpad"), "Cartesian jog (IK)",
                        "planned + collision-checked before moving")
 
     def on_mount(self) -> None:
         self.refresh_poses()
+        self.sync_motion()
         self.show_status({"connected": False, "msg": "waiting for the robot agent…"})
 
     # ----------------------------------------------------------- status
@@ -303,7 +323,7 @@ class RobotTab(Horizontal):
                                  + f"  · {p.get('saved', '')}[/]", id=name))
         if not poses:
             ol.add_option(Option(f"[{MUTED}]no saved pose yet: jog the arm, type a name, "
-                                 "Save here[/]", id="", disabled=True))
+                                 "Save new[/]", id="", disabled=True))
         elif select in poses:
             ol.highlighted = ol.get_option_index(select)
 
@@ -337,6 +357,9 @@ class RobotTab(Horizontal):
         elif bid in ("jog-minus", "jog-plus"):
             ev.stop()
             self._jog("+" if bid == "jog-plus" else "-")
+        elif bid == "pose-new":
+            ev.stop()
+            self._save_pose(new=True)
         elif bid == "pose-save":
             ev.stop()
             self._save_pose()
@@ -421,13 +444,20 @@ class RobotTab(Horizontal):
         self.refresh_poses(select=new)
         self.app.notify(f"pose {old} renamed {new}")
 
-    def _save_pose(self) -> None:
+    def _save_pose(self, new: bool = False) -> None:
+        """new=True: always a new entry; a taken name gets _2, _3 … appended."""
         st = self.app.robot.status or {}
         if not st.get("connected") or not st.get("joints"):
             self.app.notify("Robot not connected: no pose to save.", severity="warning")
             return
         name = clean_name(self.query_one("#pose-name", Input).value) or \
             time.strftime("pose_%H%M%S")
+        if new:
+            taken = load_poses()
+            import re
+            base, k = (re.sub(r"_\d+$", "", name) if name in taken else name), 2
+            while name in taken:
+                name, k = f"{base}_{k}", k + 1
         entry = {"joints": st["joints"], "tcp": st.get("tcp"),
                  "saved": time.strftime("%Y-%m-%d %H:%M")}
 
@@ -437,11 +467,71 @@ class RobotTab(Horizontal):
             save_poses(poses)
             self.refresh_poses(select=name)
             self.app.notify(f"pose {name} saved")
-        if name in load_poses():
+        if not new and name in load_poses():
             self.app.confirm(f"Replace the saved pose [b]{name}[/b] with the current one?",
                              write, yes="Replace")
         else:
             write()
+
+    # ------------------------------------------------------ smoothing
+    MV = {"mv-smooth": "acquisition.motion.smooth", "mv-acc": "acquisition.motion.max_acc_deg_s2",
+          "mv-jerk": "acquisition.motion.max_jerk_deg_s3"}
+
+    def motion_values(self) -> dict:
+        """The smoothing the next Go to uses: TUI change, else default.yaml, else
+        the acquisition's defaults (the same for both)."""
+        from ..hw import _acq_import
+        _acq_import()
+        import acquire
+        d = acquire.MOTION_DEFAULTS
+        out = {}
+        for wid, path in self.MV.items():
+            v = self.app.value(path)
+            out[path.rsplit(".", 1)[1]] = d[path.rsplit(".", 1)[1]] if v is None else v
+        return acquire.motion_cfg({"motion": out})
+
+    def sync_motion(self) -> None:
+        """Shows the current values (also after a change in the Run tab)."""
+        try:
+            m = self.motion_values()
+        except Exception:
+            return
+        self._syncing = True
+        try:
+            self.query_one("#mv-smooth", Checkbox).value = bool(m["smooth"])
+            for wid, key in (("mv-acc", "max_acc_deg_s2"), ("mv-jerk", "max_jerk_deg_s3")):
+                w = self.query_one(f"#{wid}", Input)
+                if not w.has_focus:
+                    w.value = f"{m[key]:g}"
+            changed = any(p in self.app.overrides for p in self.MV.values())
+            self.query_one("#mv-row").set_class(changed, "changed")
+            self.query_one("#mv-state", Static).update(
+                f"[{WARN}]changed (not saved)[/]" if changed else "")
+        finally:
+            self._syncing = False
+
+    def on_show(self) -> None:
+        self.sync_motion()
+
+    @on(Checkbox.Changed, "#mv-smooth")
+    def _mv_smooth(self, ev: Checkbox.Changed) -> None:
+        if not getattr(self, "_syncing", False):
+            self.app.set_override(self.MV["mv-smooth"], bool(ev.value))
+            self.sync_motion()
+
+    @on(Input.Changed, "#mv-acc, #mv-jerk")
+    def _mv_num(self, ev: Input.Changed) -> None:
+        if getattr(self, "_syncing", False):
+            return
+        f = schema.field_for(self.MV[ev.input.id])
+        try:
+            v = schema.coerce(f.kind, ev.value, f.lo, f.hi)
+        except (ValueError, TypeError):
+            ev.input.set_class(True, "-invalid")
+            return
+        ev.input.set_class(False, "-invalid")
+        self.app.set_override(f.path, v)
+        self.sync_motion()
 
     def _go_pose(self) -> None:
         name = self._highlighted_pose()
@@ -449,12 +539,18 @@ class RobotTab(Horizontal):
         if not p:
             return
         q = " ".join(f"{v:.3f}" for v in p["joints"])
+        m = self.motion_values()
+        sm = f"{int(m['smooth'])} {m['max_acc_deg_s2']:g} {m['max_jerk_deg_s3']:g}"
 
         async def go():
-            plan = await self.app.robot_request(f"planj {q} 10", motion=True)
+            plan = await self.app.robot_request(f"planj {q} 10 {sm}", motion=True)
             if plan is None or not plan.get("ok"):
                 return
-            self.app.confirm(f"MoveJ to [b]{name}[/b] at 10 %: {plan.get('msg')}.\nArea clear?",
-                             lambda: self.app.robot_cmd(f"movej {q} 10", motion=True, timeout=120),
+            how = (f"smooth: acc ≤ {m['max_acc_deg_s2']:g} °/s², jerk ≤ "
+                   f"{m['max_jerk_deg_s3']:g} °/s³" if m["smooth"] else "smoothing off")
+            self.app.confirm(f"MoveJ to [b]{name}[/b] at 10 % ({how}): {plan.get('msg')}."
+                             "\nArea clear?",
+                             lambda: self.app.robot_cmd(f"movej {q} 10 {sm}", motion=True,
+                                                        timeout=120),
                              yes="Move")
         self.app.run_worker(go(), group="robot")
