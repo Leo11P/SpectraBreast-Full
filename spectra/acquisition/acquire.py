@@ -45,6 +45,7 @@ DEFAULT_CONFIG = os.path.join(REPO_ROOT, "configs", "default.yaml")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from cameras import calibration_dir_name, open_camera, resolve_camera_cfg  # noqa: E402
+import end_effector  # noqa: E402
 from live_view import LiveView, focus_score  # noqa: E402
 
 
@@ -696,9 +697,123 @@ def run_verify(cfg, robot, T_c2g, K, D, cam):
 
 
 # -----------------------------------------------------------------------------
+#  Offline preview (`spectra acquire preview --offline`): no robot, no camera
+# -----------------------------------------------------------------------------
+class _NoCamera:
+    """Camera stand-in of the offline preview: only the stream size (intrinsics
+    come from the calibration file, as for a camera without factory intrinsics)."""
+
+    def __init__(self, cam_cfg):
+        self.kind = cam_cfg["type"]
+        self.w, self.h = int(cam_cfg["width"]), int(cam_cfg["height"])
+
+    def factory_intrinsics(self):
+        return None
+
+    def grab(self, *a, **k):
+        return None
+
+    latest = grab
+
+    def stop(self):
+        pass
+
+
+#: posture the offline start pose is solved near when no acquisition gives one
+#: (elbow up, camera looking down: the start of the November acquisitions).
+_OFFLINE_REF_JOINTS = [-87.5, -107.5, -99.0, -79.0, 92.6, 46.9]
+
+
+def _latest_acquisition(cfg):
+    """The acquisition the offline preview takes the sample position from: this
+    sample's folder if it was acquired, else the most recent in input_vision/."""
+    if os.path.isfile(os.path.join(cfg["_out_dir"], "manifest.json")):
+        return cfg["_out_dir"]
+    root = os.path.join(cfg["_data_root"], "input_vision")
+    found = [os.path.join(root, d) for d in (os.listdir(root) if os.path.isdir(root) else [])
+             if os.path.isfile(os.path.join(root, d, "manifest.json"))]
+    return max(found, key=lambda d: os.path.getmtime(os.path.join(d, "manifest.json"))) \
+        if found else None
+
+
+def _optical_axes_meeting_point(acq_dir, T_c2g):
+    """Point nearest (least squares) to the optical axes of the photos of an
+    acquisition: the sample the camera was aimed at. Uses that acquisition's
+    hand-eye (camera_parameters/camera2ee.npy, m) when present. Returns
+    (point_mm, median camera distance_mm, n poses, first joints) or None."""
+    with open(os.path.join(acq_dir, "manifest.json"), encoding="utf-8") as f:
+        entries = json.load(f)
+    if isinstance(entries, dict):
+        entries = entries.get("poses") or entries.get("entries") or []
+    he_path = os.path.join(acq_dir, "camera_parameters", "camera2ee.npy")
+    T_he = np.asarray(T_c2g, float)
+    if os.path.isfile(he_path):
+        T_he = np.load(he_path).astype(float); T_he[:3, 3] *= 1000.0
+    P, Z = [], []
+    for e in entries:
+        if e.get("flange_cmd") is not None:
+            T = pose_to_T(e["flange_cmd"]) @ T_he
+            P.append(T[:3, 3]); Z.append(T[:3, 2])
+    if len(P) < 3:
+        return None
+    A = np.zeros((3, 3)); b = np.zeros(3)
+    for p, z in zip(P, Z):
+        M = np.eye(3) - np.outer(z, z)
+        A += M; b += M @ p
+    if np.linalg.cond(A) > 1e6:
+        return None
+    c = np.linalg.solve(A, b)
+    q0 = next((e.get("joints_cmd") or e.get("joints_deg") for e in entries
+               if e.get("joints_cmd") or e.get("joints_deg")), None)
+    return c, float(np.median(np.linalg.norm(np.array(P) - c, axis=1))), len(P), q0
+
+
+def bootstrap_offline(robot, cfg, T_c2g):
+    """Offline stand-in of bootstrap(): no camera, so the sample position comes
+    from acquisition.offline.target_mm or, if null, from where the optical axes of
+    the latest acquisition meet; up = +Z of the base. The robot 'starts' at
+    offline.start_joints_deg or with the camera offline.start_height_mm straight
+    above the target. No marker is known (no coverage check, no phantom)."""
+    ocfg = cfg.get("offline") or {}
+    ref_q = None
+    if ocfg.get("target_mm") is not None:
+        centroid = np.asarray(ocfg["target_mm"], float).ravel()[:3]
+        print(f"[offline] target from acquisition.offline.target_mm: {np.round(centroid, 1).tolist()} mm")
+    else:
+        acq_dir = _latest_acquisition(cfg)
+        hit = _optical_axes_meeting_point(acq_dir, T_c2g) if acq_dir else None
+        if hit is None:
+            raise SystemExit("[offline] no previous acquisition to place the sample: set "
+                             "acquisition.offline.target_mm (sample centre in robot base, mm).")
+        centroid, dist, n, ref_q = hit
+        print(f"[offline] target = where the optical axes of {os.path.basename(acq_dir)} meet "
+              f"({n} poses, camera at {dist:.0f} mm): {np.round(centroid, 1).tolist()} mm "
+              "(set acquisition.offline.target_mm to change it)")
+    up = np.array([0.0, 0.0, 1.0])
+    if ocfg.get("start_joints_deg") is not None:
+        robot.q = [float(v) for v in ocfg["start_joints_deg"]]
+    else:
+        h = float(ocfg.get("start_height_mm", 250.0))
+        cam_pos = centroid + h * up
+        T = np.eye(4); T[:3, :3] = look_at_R(cam_pos, centroid); T[:3, 3] = cam_pos
+        robot.q = robot.inverse_kin_near(gripper_pose_from_camera_T(T, T_c2g),
+                                         ref_q or _OFFLINE_REF_JOINTS)
+        if robot.q is None:
+            raise SystemExit(f"[offline] the camera {h:.0f} mm above the target is not reachable: "
+                             "change acquisition.offline.start_height_mm / target_mm or set "
+                             "start_joints_deg.")
+    print(f"[offline] start joints (deg) = {np.round(robot.q, 1).tolist()}")
+    T_c2b, _ = camera_T_base(robot, T_c2g)
+    return {"centroid": centroid, "up": up, "corners_base": np.zeros((0, 3)),
+            "cam_pos": T_c2b[:3, 3], "centers_by_id": {}, "corners_by_id": {}}
+
+
+# -----------------------------------------------------------------------------
 #  Bootstrap: sample centroid + normal estimate (median over several frames)
 # -----------------------------------------------------------------------------
 def bootstrap(robot, cam, cfg, T_c2g, K, D):
+    if cfg.get("_offline"):
+        return bootstrap_offline(robot, cfg, T_c2g)
     L = float(cfg["aruco"]["marker_length_mm"])
     n_frames = int(cfg["target"].get("n_bootstrap_frames", 8))
     detector = make_detector(cfg["aruco"]["dictionary"])
@@ -1454,6 +1569,7 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
     # range, paths checked now, configuration changes through a pose above the
     # sample (see plan_sequence). Needs the validated guard for the path checks.
     _phase("plan", f"planning {len(poses)} poses (IK + collision checks)", n=len(poses))
+    generated = poses
     poses = plan_sequence(poses, q_home, target, cfg, robot, T_c2g, K, D, guard)
     for i, wp in enumerate(poses, 1):
         if wp.get("planned"):
@@ -1492,6 +1608,15 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
                 phantom = validation_phantom_in_base(cfg, target)
                 if phantom is not None:
                     viz.show_phantom(phantom)
+                if cfg.get("_dry_run"):
+                    # the robot does not move: show the planned sequence instead
+                    # (nothing planned: the generated poses, nominal IK, to see why)
+                    if not poses and generated:
+                        print("[viz] no pose could be planned: the `plan` timeline shows the "
+                              "generated poses (nominal IK) with their collisions")
+                    viz.show_plan_playback(
+                        q_home, poses or [dict(wp, via=[]) for wp in generated], robot.forward_kin,
+                        check=guard.config_safe if guard is not None else None)
             else:
                 viz = None
         except Exception as e:
@@ -1511,7 +1636,10 @@ def run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir, use_viz=True):
                   "checked during execution, with a detour via home if needed).")
         _phase("done", f"preview: {len(poses)} poses planned, no motion", ok=True)
         print("\n[dry-run] no motion."
-              + (" Rerun viewer open with the generated poses." if viz is not None else ""))
+              + (" Rerun viewer open with the generated poses; the robot goes through the "
+                 "planned sequence on the `plan` timeline." if viz is not None else "")
+              + (" OFFLINE: URDF kinematics, sample placed by acquisition.offline, "
+                 "nothing seen by the camera." if cfg.get("_offline") else ""))
         return out_dir, 0
 
     # Safety GATE: if collision checking is ACTIVE but the model has not
@@ -2007,6 +2135,10 @@ def load_config(path, sample=None):
         cam.setdefault("camera_box", cfg.get("camera_box"))
     cfg["camera"] = cam
     cfg["camera_box"] = cam.get("camera_box")      # read by collision_guard / pipeline_viz
+    # what is on the flange (collisions + Rerun); None = camera box only
+    cfg["_end_effector"] = end_effector.resolve(acq, cam["type"], cfg["_data_root"])
+    if cfg["_end_effector"] is not None:
+        print(f"[config] end effector: {end_effector.describe(cfg['_end_effector'])}")
     cfg["_calib_dir"] = os.path.abspath(os.path.join(data_root, calibration_dir_name(cam["type"])))
     print(f"[config] {path} | sample={sample} | camera={cam['type']} | aruco={dict_name} "
           f"L={cfg['aruco']['marker_length_mm']}mm | out={cfg['_out_dir']}")
@@ -2087,20 +2219,24 @@ MODES = {
 
 
 def run(config=DEFAULT_CONFIG, mode="run", *, sample=None, ip=None, no_viz=False,
-        overwrite=False):
+        overwrite=False, offline=False):
     """Acquisition entry point (called by `spectra acquire` and `spectra full`).
 
     config: unified pipeline YAML (`acquisition:` section + `vision.aruco`).
     mode: one of MODES. sample: overrides sample_name (output in
     DATA/input_vision/<sample>/). ip: robot controller IP (default
     acquisition.robot.ip). no_viz: no Rerun viewer. overwrite: replace an
-    existing acquisition of the same sample.
+    existing acquisition of the same sample. offline (preview only): no robot
+    and no camera, URDF kinematics and the sample placed by
+    acquisition.offline (see bootstrap_offline).
     Returns the number of saved image/pose pairs for `run` / `preview`
     (None for verify / live / reset)."""
     global _EULER
     if mode not in MODES:
         raise SystemExit(f"[acquire] mode must be one of {list(MODES)}, got {mode!r}")
     verify, dry_run, reset = mode == "verify", mode == "preview", mode == "reset"
+    if offline and not dry_run:
+        raise SystemExit(f"[acquire] --offline works only with `preview` (got {mode!r}).")
     t_main0 = time.time()
 
     cfg = load_config(str(config), sample=sample)
@@ -2112,13 +2248,24 @@ def run(config=DEFAULT_CONFIG, mode="run", *, sample=None, ip=None, no_viz=False
     ip = ip or cfg["robot"].get("ip", "192.168.58.2")
     cfg.setdefault("robot", {})["ip"] = ip   # consistent for the second viz connection
 
+    ee = cfg.get("_end_effector")
+    if ee is not None and ee["camera"] is None and not reset:
+        raise SystemExit(f"[config] acquisition.end_effector.mount is {ee['mount']!r}: no camera "
+                         "on the flange, the acquisition needs one (gc1020c, gc1020c+probe, ...).")
     if cfg["camera"]["type"] != "realsense" and not cfg.get("camera_box") \
-            and not (verify or reset):
+            and end_effector.uses_camera_box(ee) and not (verify or reset):
         raise SystemExit(f"[config] acquisition.camera.{cfg['camera']['type']}.camera_box is "
                          "missing: measure the camera + lens + bracket envelope (collision "
                          "checks and viewer) before moving the robot.")
     T_c2g = load_T_cam2gripper(cfg)
-    robot = RobotIO(ip)
+    if offline:
+        from offline_robot import OfflineRobot
+        repo = (cfg.get("collision") or {}).get("repo_dir") or ROOT
+        robot = OfflineRobot(os.path.join(repo, "fairino_description", "urdf", "fairino5_v6.urdf"),
+                             pose_to_T, T_to_pose,
+                             flange_offset_mm=(cfg.get("offline") or {}).get("flange_offset_mm"))
+    else:
+        robot = RobotIO(ip)
 
     try:
         if reset:
@@ -2129,16 +2276,20 @@ def run(config=DEFAULT_CONFIG, mode="run", *, sample=None, ip=None, no_viz=False
         if str(forced).upper() in ("XYZ", "ZYX"):
             _EULER = str(forced).upper()
             print(f"[euler] convention forced by config = {_EULER}")
+        elif offline:
+            _EULER = "ZYX"
+            print("[euler] offline: no controller to detect it, using ZYX")
         else:
             detect_euler_convention(robot)
 
-        cam = open_camera(cfg["camera"])
+        cam = _NoCamera(cfg["camera"]) if offline else open_camera(cfg["camera"])
         try:
             K, D = resolve_intrinsics(cfg, cam)
             if verify:
                 run_verify(cfg, robot, T_c2g, K, D, cam)
                 return
             cfg["_dry_run"] = dry_run
+            cfg["_offline"] = offline
             out_dir = cfg["_out_dir"]
             _, n_saved = run_acquire(cfg, robot, T_c2g, K, D, cam, out_dir,
                                      use_viz=not no_viz)

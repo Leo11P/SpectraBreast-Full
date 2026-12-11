@@ -24,6 +24,7 @@ dependencies = [
     "openpyxl>=3.1",
     "pip>=26.1.2",
     "textual>=0.80",
+    "scipy>=1.15.3",
 ]
 
 [project.optional-dependencies]

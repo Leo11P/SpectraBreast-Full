@@ -490,13 +490,14 @@ class FeedForwardConfig(BaseModel):
         ),
     )
     voxel_size_rel: float = Field(
-        default=0.006, ge=0.0,
+        default=0.0, ge=0.0,
         description=(
             "Fusion voxel as a fraction of the median depth (the model's scale is "
-            "arbitrary): 0.006 ~ 1.2 mm at 200 mm. 0 = no voxel fusion."
+            "arbitrary): 0.006 ~ 1.2 mm at 200 mm. 0 = no voxel fusion (every valid "
+            "pixel: the surface grid is at pixel spacing, a coarser cloud leaves it with holes)."
         ),
     )
-    max_points: int = Field(default=2_000_000, ge=1)
+    max_points: int = Field(default=10_000_000, ge=1)
     confidence_percentile: float = Field(
         default=99.0, ge=0.0, le=100.0, description="Rerun colour map of the confidence.")
 
@@ -808,11 +809,179 @@ class ColmapConfig(BaseModel):
         default=2, ge=0,
         description="PatchMatch filter_min_num_consistent: a depth pixel is kept when "
                     "consistent with at least this many other views (COLMAP default: 2).")
+    # --- PatchMatch, more options (COLMAP defaults) ------------------------
+    patch_match_window_step: int = Field(
+        default=1, ge=1, description="Pixel step inside the NCC window (2 + a larger radius = "
+                                     "wider window at the same cost; COLMAP default 1).")
+    patch_match_num_samples: int = Field(default=15, ge=1, description="COLMAP default 15.")
+    patch_match_ncc_sigma: float = Field(default=0.6, gt=0.0, description="COLMAP default 0.6.")
+    filter_min_ncc: float = Field(
+        default=0.1, description="Filter: min NCC of a kept depth (COLMAP default 0.1; lower "
+                                 "keeps more of the weak-texture surface).")
+    filter_min_triangulation_angle: float = Field(
+        default=3.0, ge=0.0, description="Filter: min triangulation angle, deg (COLMAP default 3).")
+    filter_geom_consistency_max_cost: float = Field(
+        default=1.0, gt=0.0, description="Filter: max forward-backward reprojection error, px "
+                                         "(COLMAP default 1).")
+    # --- contrast of the images COLMAP matches -----------------------------
+    contrast: Literal["none", "clahe"] = Field(
+        default="none",
+        description="Images for SIFT and PatchMatch: 'none' = as acquired; 'clahe' = CLAHE on "
+                    "the L channel (Lab). Only COLMAP's copies change: the colours of the "
+                    "outputs come from the original images.")
+    clahe_clip_limit: float = Field(default=3.0, gt=0.0, description="OpenCV CLAHE clipLimit.")
+    clahe_tile_grid: int = Field(default=8, ge=1, description="OpenCV CLAHE tiles per side.")
+    # --- hole filling with a prior run (COLMAP + learned model) ---------------
+    prior_run_dir: Optional[str] = Field(
+        default=None,
+        description="Vision folder of a finished run of another model (e.g. "
+                    "'RESULTS/20-11-2026/{sample}/vggt_omega-512/vision'; {sample} is replaced). "
+                    "Its surface_mesh.ply is brought into COLMAP's frame (Sim3 on the camera "
+                    "centres of the shared views), rendered as a depth map per view, corrected "
+                    "by the smoothed COLMAP-minus-prior residual and used only where PatchMatch "
+                    "left no depth. null = off.")
+    prior_residual_sigma_px: float = Field(
+        default=20.0, gt=0.0, description="Gaussian sigma (px) of the residual field "
+                                          "interpolated into the holes.")
+    prior_max_residual_rel: float = Field(
+        default=0.03, gt=0.0, description="Overlap pixels with |COLMAP - prior| above this "
+                                          "fraction of the depth are outliers (not used).")
+    prior_min_weight: float = Field(
+        default=0.02, ge=0.0, le=1.0,
+        description="Below this smoothed overlap weight the residual is the view's median "
+                    "(far from any COLMAP depth).")
+    prior_max_hole_dist_px: float = Field(
+        default=0.0, ge=0.0,
+        description="Fill only hole pixels within this distance (px) of a COLMAP depth "
+                    "(0 = all hole pixels where the prior has a surface).")
+    prior_confidence: float = Field(
+        default=0.5, ge=0.0, description="Confidence of the filled pixels (COLMAP's are 1).")
+    prior_icp_iters: int = Field(
+        default=0, ge=0,
+        description="Rigid point-to-plane ICP iterations refining the prior -> COLMAP Sim3 "
+                    "(fitted on the ArUco corners; on the camera centres if < 3 shared markers). "
+                    "0 = off: on this mostly flat scene ICP is ill-posed sideways (~2 mm).")
     voxel_size_rel: float = Field(
-        default=0.006, ge=0.0, description="Fusion voxel as a fraction of the median depth (as the feed-forward models).")
-    max_points: int = Field(default=2_000_000, ge=1)
+        default=0.0, ge=0.0, description="Fusion voxel as a fraction of the median depth (as the feed-forward models).")
+    max_points: int = Field(default=10_000_000, ge=1)
     confidence_percentile: float = Field(default=99.0, ge=0.0, le=100.0)
     num_threads: int = Field(default=-1, description="CPU threads (-1 = all).")
+
+
+class ExternalMvsConfig(ColmapConfig):
+    """Shared by ``vision.acmm`` / ``vision.acmmp`` / ``vision.openmvs``: the COLMAP
+    sparse part (conditioning, SIFT, contrast, prior hole filling, fusion) as in
+    ``vision.colmap`` (its patch_match_* / filter_* fields are not used), the
+    external program, and the multi-view consistency filter of its depth maps
+    (external_mvs.py; ACMM's fusion test)."""
+
+    timeout_s: float = Field(default=7200.0, ge=0.0, description="Per external program (0 = none).")
+    num_neighbors: int = Field(default=10, ge=1, description="Neighbour views per view (pair.txt).")
+    consistency_reproj_px: float = Field(default=2.0, gt=0.0)
+    consistency_rel_depth: float = Field(default=0.01, gt=0.0)
+    consistency_normal_deg: float = Field(default=10.0, gt=0.0)
+    consistency_min_views: int = Field(default=2, ge=1)
+
+
+class AcmmConfig(ExternalMvsConfig):
+    """``vision.acmm``: ACMM (Xu & Tao, CVPR 2019), built by bash Setup_mvs.sh acmm."""
+
+    executable: str = Field(default="third_party/ACMM/build/ACMM", description="Relative to the repo.")
+
+
+class AcmmpConfig(ExternalMvsConfig):
+    """``vision.acmmp``: ACMMP (planar priors), built by bash Setup_mvs.sh acmmp.
+    Its own fusion keeps a point with 1 agreeing view (+ the dynamic test)."""
+
+    executable: str = Field(default="third_party/ACMMP/build/ACMMP", description="Relative to the repo.")
+    consistency_min_views: int = Field(default=1, ge=1)
+
+
+class OpenMvsConfig(ExternalMvsConfig):
+    """``vision.openmvs``: OpenMVS InterfaceCOLMAP + DensifyPointCloud (conda-forge
+    build in .mamba-mvs, bash Setup_mvs.sh openmvs)."""
+
+    bin_dir: str = Field(default=".mamba-mvs/bin", description="Folder of the OpenMVS programs (or its OpenMVS/).")
+    resolution_level: int = Field(default=0, ge=0, description="0 = full resolution (OpenMVS default 1 = half).")
+    number_views: int = Field(default=8, ge=0, description="Neighbour views per depth map (0 = all).")
+    extra_args: List[str] = Field(default_factory=list, description="More DensifyPointCloud options.")
+
+
+class LearnedMvsConfig(ExternalMvsConfig):
+    """Shared by ``vision.geomvsnet`` / ``vision.mvsformerpp`` (learned_mvs.py):
+    COLMAP sparse model + a cascade MVS network per reference view, then the
+    consistency filter of ExternalMvsConfig."""
+
+    repo_dir: str = Field(default="", description="Authors' repo clone, relative to the repo (Setup_extra_models.sh).")
+    checkpoint: str = Field(default="", description="Weights file, relative to the repo.")
+    num_src_views: int = Field(default=6, ge=1, description="Source views per reference view.")
+    conf_threshold: float = Field(default=0.5, ge=0.0, le=1.0, description="Photometric confidence kept.")
+
+
+class GeomvsnetConfig(LearnedMvsConfig):
+    """``vision.geomvsnet``: GeoMVSNet, released DTU checkpoint."""
+
+    repo_dir: str = Field(default="third_party/geomvsnet")
+    checkpoint: str = Field(default="checkpoints/geomvsnet/model_geomvsnet_release.ckpt")
+    conf_threshold: float = Field(default=0.3, ge=0.0, le=1.0,
+                                  description="Max probability of 4 planes (>= 0.25); authors' DTU fusion: 0.3.")
+
+
+class MvsformerppConfig(LearnedMvsConfig):
+    """``vision.mvsformerpp``: MVSFormer++ (tnt_ckpt = BlendedMVS + DTU fine-tuned, download by hand)."""
+
+    repo_dir: str = Field(default="third_party/MVSFormerPlusPlus")
+    checkpoint: str = Field(default="checkpoints/mvsformerpp/tnt_ckpt/model_best.pth")
+    num_depths: int = Field(default=192, ge=2, description="Depth hypotheses of the range (first/last used).")
+    tmp: List[float] = Field(default_factory=lambda: [5.0, 5.0, 5.0, 1.0], description="Authors' test 'tmp'.")
+
+
+class Multiview3rConfig(FeedForwardConfig):
+    """Shared by ``vision.must3r`` / ``cut3r`` / ``fast3r`` (multiview3r.py)."""
+
+    conditioning: Literal["none", "k"] = Field(
+        default="k", description="'k' = cameras fitted by PnP with the calibrated K; 'none' = the model's own.")
+    zoom: float | Literal["auto"] = Field(default="auto")
+    repo_dir: str = Field(default="")
+    checkpoint: str = Field(default="")
+    image_size: int = Field(default=512, ge=64, description="Long side (DUSt3R-style, sides multiple of 16).")
+    conf_threshold: float = Field(default=1.0, ge=0.0, description="Absolute minimum of the model confidence (>= 1 by design).")
+    conf_percentile: float = Field(
+        default=30.0, ge=0.0, lt=100.0,
+        description="Per view, drop the points below this percentile of the confidence (the "
+                    "confidence scales differ between models; 0 = off).")
+
+
+class Must3rConfig(Multiview3rConfig):
+    repo_dir: str = Field(default="third_party/must3r")
+    checkpoint: str = Field(default="checkpoints/must3r/MUSt3R_512.pth")
+    amp: Literal["bf16", "fp16", "fp32"] = Field(default="bf16")
+    refinement_iters: int = Field(default=1, ge=0)
+
+
+class Cut3rConfig(Multiview3rConfig):
+    repo_dir: str = Field(default="third_party/CUT3R")
+    checkpoint: str = Field(default="checkpoints/cut3r/cut3r_512_dpt_4_64.pth")
+    revisit: int = Field(default=2, ge=1, description="Passes over the views (the state is updated on the first).")
+
+
+class Fast3rConfig(Multiview3rConfig):
+    repo_dir: str = Field(default="third_party/fast3r")
+    checkpoint: str = Field(default="checkpoints/fast3r/Fast3R_ViT_Large_512", description="HF snapshot folder.")
+
+
+class Moge3Config(FeedForwardConfig):
+    """``vision.moge3``: MoGe-3 per view + ArUco scale + robot poses (moge3_backend.py)."""
+
+    conditioning: Literal["kpose"] = Field(default="kpose")
+    zoom: float | Literal["auto"] = Field(default="auto")
+    checkpoint: str = Field(default="Ruicheng/moge-3-vitl", description="HF id (cache) or local model.pt.")
+    max_side: int = Field(default=1024, ge=64, description="Network input long side (no upscaling).")
+    resolution_level: int = Field(default=9, ge=0, le=9)
+    refine_steps: int = Field(default=3, ge=0)
+    fp16: bool = Field(default=True)
+    scale_from: Literal["aruco", "model"] = Field(
+        default="aruco", description="Per-view scale: ArUco PnP depths, or MoGe's metric scale as is.")
 
 
 class ReconstructionConfig(BaseModel):
@@ -830,6 +999,13 @@ class ReconstructionConfig(BaseModel):
         default=DEFAULT_BACKEND,
         description=f"Reconstruction model: one of {sorted(BACKENDS)}.",
     )
+    #: Free label appended to the results folder name (<backend>[-<variant>]-<run_tag>),
+    #: for configurations the variant keys do not tell apart (e.g. colmap-k-clahe,
+    #: mast3r-sfm-sub2). null / "none" = no label.
+    run_tag: Optional[str] = Field(
+        default=None,
+        description="Label appended to the model folder name (e.g. 'clahe' -> colmap-k-clahe).",
+    )
     # One section per model (a new back-end adds its own here).
     mast3r: Mast3rConfig = Field(default_factory=Mast3rConfig)
     vggt_omega: VggtOmegaConfig = Field(default_factory=VggtOmegaConfig)
@@ -839,6 +1015,15 @@ class ReconstructionConfig(BaseModel):
     dust3r: Dust3rConfig = Field(default_factory=Dust3rConfig)
     pow3r: Pow3rConfig = Field(default_factory=Pow3rConfig)
     colmap: ColmapConfig = Field(default_factory=ColmapConfig)
+    acmm: AcmmConfig = Field(default_factory=AcmmConfig)
+    acmmp: AcmmpConfig = Field(default_factory=AcmmpConfig)
+    openmvs: OpenMvsConfig = Field(default_factory=OpenMvsConfig)
+    geomvsnet: GeomvsnetConfig = Field(default_factory=GeomvsnetConfig)
+    mvsformerpp: MvsformerppConfig = Field(default_factory=MvsformerppConfig)
+    must3r: Must3rConfig = Field(default_factory=Must3rConfig)
+    cut3r: Cut3rConfig = Field(default_factory=Cut3rConfig)
+    fast3r: Fast3rConfig = Field(default_factory=Fast3rConfig)
+    moge3: Moge3Config = Field(default_factory=Moge3Config)
     rerun: RerunConfig = Field(default_factory=RerunConfig)
 
     @field_validator("backend")

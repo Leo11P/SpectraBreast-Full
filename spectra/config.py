@@ -316,8 +316,9 @@ class CalibrationHandEye(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     method: Literal["PARK", "TSAI", "HORAUD", "ANDREFF", "DANIILIDIS"] = "PARK"
-    outlier_sigma: float = Field(default=0.5, ge=0.0)
-    max_reproj_err_px: float = Field(default=0.4, gt=0.0)
+    outlier_sigma: float = Field(default=2.5, ge=0.0)
+    max_reproj_err_px: float = Field(default=1.0, gt=0.0)
+    refine: bool = True                          # joint reprojection refinement after the closed-form solve
     only_images: List[str] = Field(default_factory=list)
 
 

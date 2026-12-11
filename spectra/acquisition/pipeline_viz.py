@@ -145,6 +145,7 @@ class PipelineViz:
         # NOT the rerun-viz project config.yaml (a different calibration/
         # geometry, used only for URDF/mesh/code).
         self.camera_box_cfg = cfg.get("camera_box") if isinstance(cfg, dict) else None
+        self.cfg = cfg if isinstance(cfg, dict) else {}
         ccfg = (cfg.get("collision") or {}) if isinstance(cfg, dict) else {}
         self.floor_margin_mm = float(ccfg.get("floor_margin_mm", 15.0))
 
@@ -191,26 +192,38 @@ class PipelineViz:
         else:
             T_c2g = self._fallback_camera_box()["T_cam2gripper"]
 
-        CB = self.camera_box_cfg or self._fallback_camera_box()
+        # what is on the flange (acquisition.end_effector; None = camera box only)
+        import end_effector
+        ee = end_effector.from_cfg(self.cfg)
+        end_effector.apply_to_collision_module(col, ee)
+        CB = self.camera_box_cfg
+        if CB is None and end_effector.uses_camera_box(ee):
+            CB = self._fallback_camera_box()
 
-        # collision_fr5: camera FK + collision box of the live robot
+        # collision_fr5: camera FK + end-effector geometry of the live robot
         col.URDF_PATH = urdf_path
         col.MIN_Z_MM = self.floor_margin_mm
         col.EULER_ORDER = self.euler_order
         col.T_CAM2GRIPPER_MM = T_c2g.copy()
-        col.CAM_BOX_L_MM = float(CB["length_mm"])
-        col.CAM_BOX_W_MM = float(CB["width_mm"])
-        col.CAM_BOX_H_MM = float(CB["height_mm"])
-        col.SUPPORT_EXTENSION_MM = float(CB["support_extension_mm"])
-        col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
-                                              CB.get("margin_mm", 10.0)))
+        if CB is not None:
+            col.CAM_BOX_L_MM = float(CB["length_mm"])
+            col.CAM_BOX_W_MM = float(CB["width_mm"])
+            col.CAM_BOX_H_MM = float(CB["height_mm"])
+            col.SUPPORT_EXTENSION_MM = float(CB["support_extension_mm"])
+            col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
+                                                  CB.get("margin_mm", 10.0)))
+        tip = None if ee is None else ee.get("probe_tip_flange_mm")
+        viz.PROBE_TIP_FLANGE_M = None if tip is None else np.asarray(tip, float) / 1000.0
+        if ee is not None:
+            print(f"[viz] end effector: {end_effector.describe(ee)}")
 
         # rerun_viz: only what _log_camera_frame needs
         viz.URDF_PATH = urdf_path
         viz.MIN_Z_MM = self.floor_margin_mm
         viz.T_CAM2GRIPPER = T_c2g.copy()
         viz.POLL_HZ = self.poll_hz
-        viz.SHOW_CAMERA_FRAME = self.show_camera_frame
+        # no camera frustum when the mount carries no camera (probe only)
+        viz.SHOW_CAMERA_FRAME = self.show_camera_frame and (ee is None or ee.get("camera") is not None)
         viz.SHOW_COLLISION_BOXES = self.show_collision_boxes
         viz.CAM_PINHOLE_DISTANCE_M = self.cam_pinhole_distance_m
         # pinhole panel intrinsics: use the REAL pipeline ones if available
@@ -281,6 +294,8 @@ class PipelineViz:
                 rr.log(ent, rr.Clear(recursive=True))
             print(f"[viz] {'reusing the open Rerun viewer' if reuse else 'viewer opened'} "
                   f"(RAM cap {self.memory_limit}); acquisition layout")
+            if self.cfg.get("_dry_run"):
+                rr.set_time("plan", sequence=0)
 
             # drawn: painted URDF if generated (stale / collision meshes
             # blanked); urdf_path (plain) stays the collision model's
@@ -314,11 +329,9 @@ class PipelineViz:
     def _base_frame(self):
         return self.rr.CoordinateFrame("base_link")
 
-    def _blueprint(self, show_robot=True):
+    def _blueprint(self, show_robot=True, timeline=None):
         """The shared cell layout (rerun_hub.cell_blueprint) in its acquisition
-        flavour. The robot and the live camera are ALWAYS visible (the operator
-        must see where the arm is at every moment); `show_robot` is kept for
-        API compatibility and ignored."""
+        flavour. The robot and the live camera are ALWAYS visible."""
         return self.hub.cell_blueprint(acquisition=True)
 
     def _hide_robot(self):
@@ -441,6 +454,64 @@ class PipelineViz:
             print(msg)
         except Exception as exc:
             print(f"[viz] warning: pose preview not logged ({exc})")
+
+    def show_plan_playback(self, q_start, poses, forward_kin, check=None, steps=10):
+        """Preview only (the robot does not move): the robot with its end effector
+        goes through the planned sequence on the `plan` timeline - start pose ->
+        [pose above the sample] -> pose 1 -> ..., joint-space interpolation like
+        MoveJ, `steps` frames per move. Scrub the timeline to look at the end
+        effector against the arm, the floor and the sample. check(q) -> (ok,
+        reasons) (CollisionGuard.config_safe): the frames that fail get a red
+        point with the reasons at the flange."""
+        if not self.ready or self.urdf_tree is None or not poses:
+            return
+        try:
+            rr, viz = self.rr, self.viz
+            if self.col_model is not None:
+                # wrist3 -> flange offset, as in begin_robot_phase (here from the FK)
+                self.col_model.verbose = False
+                self.col_model.validate_tcp(q_start, forward_kin(q_start), set_tool=True)
+            seq = [(list(map(float, q_start)), "start")]
+            for i, wp in enumerate(poses, 1):
+                for q in wp.get("via") or []:
+                    seq.append((list(map(float, q)), f"above the sample -> {i}"))
+                seq.append((list(map(float, wp["joints"])),
+                            f"{i}: {wp['layer']} az={wp['azim_deg']:.0f}"))
+            frames = [(np.asarray(seq[0][0]), seq[0][1])]
+            for (q0, _), (q1, label) in zip(seq[:-1], seq[1:]):
+                q0, q1 = np.asarray(q0), np.asarray(q1)
+                frames += [(q0 + (q1 - q0) * s / steps, label if s == steps else None)
+                           for s in range(1, steps + 1)]
+            w = viz.WORLD_ROOT
+            n_bad = 0
+            for k, (q, label) in enumerate(frames):
+                rr.set_time("plan", sequence=k)
+                viz._log_joint_transforms(self.urdf_tree, q)
+                if self.col_model is not None and viz.SHOW_CAMERA_FRAME:
+                    viz._log_camera_frame(self.col_model, q)
+                if self.col_model is not None and viz.SHOW_COLLISION_BOXES:
+                    viz._log_collision_boxes(self.col_model, q)
+                fk = forward_kin(q)
+                p = (np.asarray(fk[:3], float) / 1000.0).tolist() if fk else None
+                if label is not None and p is not None:
+                    rr.log(f"{w}/plan/pose", self._base_frame(),
+                           rr.Points3D([p], colors=[COLOR_PHOTO], radii=POINT_RADIUS_M,
+                                       labels=[label]))
+                ok, reasons = check(list(q)) if check is not None else (True, [])
+                if not ok and p is not None:
+                    n_bad += 1
+                    rr.log(f"{w}/plan/collision", self._base_frame(),
+                           rr.Points3D([p], colors=[COLOR_PREVIEW_UNSAFE],
+                                       radii=3 * POINT_RADIUS_M, labels=["; ".join(reasons)]))
+                else:
+                    rr.log(f"{w}/plan/collision", rr.Clear(recursive=False))
+            self.rr.send_blueprint(self._blueprint(show_robot=True, timeline="plan"),
+                                   make_active=True)
+            print(f"[viz] planned sequence on the `plan` timeline: {len(seq)} configurations, "
+                  f"{len(frames)} frames" + (f", {n_bad} in collision (red point)"
+                                             if check is not None else ""))
+        except Exception as exc:
+            print(f"[viz] warning: planned sequence not shown ({exc})")
 
     def wait_prelude(self):
         """Waits VIZ_PRELUDE_S seconds (robot still idle)."""

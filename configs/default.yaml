@@ -181,7 +181,7 @@ acquisition:
     #   gc1020c   -> DATA/camera_calibration_gc1020c/
     # Keys at this level are shared; the same key in the selected block wins.
     type: gc1020c
-    n_avg_frames: 1
+    n_avg_frames: 3
 
     realsense:
       width: 1280
@@ -308,6 +308,35 @@ acquisition:
     # floor_per_link_mm: {shoulder_link: 40}
     # repo_dir: null            # default: spectra/acquisition (URDF/mesh/collision_fr5)
 
+  # What is mounted on the flange: collision checks (collision_fr5 / collision_guard)
+  # and Rerun. One CAD STL per mount, in the CAD assembly frame (mm), in data_root/stl_dir.
+  # Cameras without CAD (RealSense D456) use acquisition.camera.<type>.camera_box,
+  # placed with the camera hand-eye. The camera of the mount must be
+  # acquisition.camera.type; a mount without camera (probe) cannot acquire photos.
+  end_effector:
+    mount: gc1020c       # gc1020c | probe | gc1020c+probe | realsense | realsense+probe
+    stl_dir: STLcomponenti     # relative to data_root (DATA/STLcomponenti)
+    # CAD assembly frame -> robot flange (controller tool 0: origin at the centre of
+    # the flange face, Z out of the robot). In CAD coordinates: the flange centre on
+    # the connector's mounting face (centre of the 4 x M6 holes, PCD 50) and the CAD
+    # directions of the flange Z (towards probe tip / camera lens) and X axes.
+    cad_to_flange:
+      origin_mm: [465.05, 63.68, 285.31]
+      z_axis: [0, 0, 1]
+      x_axis: [-1, 0, 0]       # from the GC1020C hand-eye (lens axis within 1 mm); [1, 0, 0] put the camera 120 mm off
+    margin_mm: 3.0             # meshes closer than this to a link = collision (0 = contact only)
+    ignore_links: [wrist3_link]   # the flange the connector is bolted to
+    probe_tip_cad_mm: [385.8, 57.3, 469.1]          # tip of Probe.stl (CAD) -> Rerun tip frame
+    gc1020c_lens_axis_cad_mm: [524.8, 63.7, 354.2]  # lens axis (CAD +Z): checked against the hand-eye
+    mounts:
+      gc1020c:         {camera: gc1020c, probe: false, meshes: ["Connector + GC1020C.stl"]}
+      probe:           {camera: null, probe: true, meshes: ["Connector + probe.stl"]}
+      gc1020c+probe:   {camera: gc1020c, probe: true, meshes: ["Connector + probe + GC1020C.stl"]}
+      # RealSense D456: no CAD, its camera_box (124 x 26 x 29 mm). How it mounts with the
+      # probe is not defined yet: realsense+probe = camera box + connector + probe (TO UPDATE).
+      realsense:       {camera: realsense, probe: false, camera_box: true}
+      realsense+probe: {camera: realsense, probe: true, camera_box: true, meshes: ["Connector + probe.stl"]}
+
   viz:
     enable: true
     prelude_s: 5.0
@@ -319,6 +348,17 @@ acquisition:
     show_collision_boxes: true
     camera_pinhole_distance_m: 0.06
     # repo_dir: null            # default: spectra/acquisition
+
+  # `spectra acquire preview --offline`: the preview with NO robot and NO camera
+  # (URDF kinematics instead of the controller), to check the plan, the
+  # collisions and the end effector in Rerun. The sample is not seen: its
+  # position comes from here.
+  offline:
+    target_mm: null            # sample centre in robot base [x, y, z] mm; null = where the
+                               # optical axes of the latest acquisition meet
+    start_joints_deg: null     # start pose; null = camera straight above the target ...
+    start_height_mm: 250       # ... at this distance
+    flange_offset_mm: [0.0, 0.0, 99.7]   # URDF wrist3_link -> controller flange (measured)
 
   # tilt_deg: 0 = top-down, 90 = laterale. depth: salva o meno la depth per il layer.
   layers:
@@ -363,7 +403,7 @@ acquisition:
 calibration:
   board:
     chessboard_size: [7, 4]      # INNER corners (columns, rows)
-    square_size_mm:  33.8        # physical square side (MEASURE IT!)
+    square_size_mm:  9.91       # physical square side (MEASURE IT!)
 
   # K, D used by BOTH hand-eye and validation:
   #   realsense -> input/calibration/intrinsics_realsense.json (factory values,
@@ -378,8 +418,11 @@ calibration:
 
   hand_eye:
     method:            PARK      # PARK | TSAI | HORAUD | ANDREFF | DANIILIDIS
-    outlier_sigma:     0.5       # outlier threshold: median + sigma*std (lower = stricter)
-    max_reproj_err_px: 0.5       # views with mean PnP reprojection error above it are EXCLUDED
+    outlier_sigma:     2.5       # outlier threshold: median + sigma*std (lower = stricter)
+    max_reproj_err_px: 0.5       # views with RMS PnP reprojection error above it are EXCLUDED
+                                 # (keep it well above the intrinsics RMS, ~0.4 px)
+    refine:            true      # after the closed-form solve, refine cam2gripper + board pose
+                                 # by minimizing the corner reprojection error over all kept views
     only_images: []              # optional subset, e.g. ["img0001.png"]; empty = all
 
   acquisition:
@@ -403,7 +446,7 @@ calibration:
 
 
 # =============================================================================
-# VISION 
+# VISION (MASt3R-SfM + ArUco)
 # =============================================================================
 vision:
   input:
@@ -492,6 +535,7 @@ vision:
     model_name: naver/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric
     pipeline_variant: sfm #dense
     scene_graph: auto
+    # Only needed when scene_graph contains "retrieval".
     retrieval_model: null
     sfm_subsample: 4
     sfm_lr1: 0.07
@@ -504,6 +548,13 @@ vision:
     sfm_min_conf_thr: 1.5
     sfm_clean_depth: true
     image_size: 512
+    # MASt3R input zoom: MASt3R gets the central 1/zoom of every image (the same
+    # window for all, resized to image_size) -> zoom x more pixels on the sample,
+    # same network size and time. 1 = whole image (off); a number >= 1; auto =
+    # the largest zoom (<= zoom_max) that keeps every detected ArUco corner,
+    # with zoom_margin, in the window. ArUco detection and colours use the whole
+    # images, outputs stay in the original pixels; the crops MASt3R saw are in
+    # <run>/inputs_mast3r_zoom/.
     zoom:          auto
     zoom_max:      2.5     # 2.5 = 1 network pixel per image pixel (1280-px images, image_size 512)
     zoom_margin:   0.9     # window half-size >= (1 + margin) x the farthest marker corner from the centre
@@ -527,6 +578,11 @@ vision:
     confidence_percentile: 99.0
 
   vggt_omega:
+    # VGGT-Omega (feed-forward, all views in one pass; no robot poses / K in
+    # input: the scale comes from the ArUco markers). Weights: gated HF repo
+    # facebook/VGGT-Omega, README §1.6.
+    # 512 = vggt_omega_1b_512.pt (authors: in-the-wild use)
+    # 416 = vggt_omega_1b_416_reproduce.pt (authors: reference for benchmarks)
     variant: "512"
     checkpoint: null            # null = the variant's, from HF (HF_HOME cache); or a local .pt
     image_resolution: null      # null = the variant's (512 / 416)
@@ -538,12 +594,18 @@ vision:
     conf_percentile: 20.0       # drop the points below this confidence percentile (authors' demo)
     filter_depth_edges: true    # drop flying points at depth discontinuities
     depth_edge_rtol: 0.03
-    voxel_size_rel: 0.006       # fusion voxel = 0.006 x median depth (~1.2 mm at 200 mm)
-    max_points: 2000000
+    voxel_size_rel: 0.0         # fusion voxel as a fraction of the median depth; 0 = none (every valid pixel: the surface grid is at pixel spacing)
+    max_points: 10000000
     confidence_percentile: 99.0 # Rerun colour map
     autocast: true
 
+  # The feed-forward models below share: zoom / zoom_max / zoom_margin (as
+  # mast3r), center_principal_point, voxel_size_rel, max_points,
+  # confidence_percentile (see vggt_omega). conditioning: none = images only,
+  # k = + calibrated intrinsics, kpose = + robot poses. variant and
+  # conditioning go in the results folder name (e.g. pi3-x-kpose).
   pi3:
+    # Pi3X (x, authors' recommendation) or Pi3 (base); weights yyfz233/Pi3X, yyfz233/Pi3
     variant: x
     conditioning: none          # none | k | kpose (Pi3X only)
     checkpoint: null            # null = HF repo of the variant; or a local folder / .safetensors
@@ -555,11 +617,12 @@ vision:
     conf_threshold: 0.1         # sigmoid(conf) below it dropped (authors' example)
     filter_depth_edges: true
     depth_edge_rtol: 0.03
-    voxel_size_rel: 0.006
-    max_points: 2000000
+    voxel_size_rel: 0.0
+    max_points: 10000000
     confidence_percentile: 99.0
 
   da3:
+    # Depth Anything 3, weights depth-anything/DA3<VARIANT> (CC BY-NC 4.0)
     variant: nested-giant-large-1.1   # nested-giant-large-1.1 | giant-1.1 | large-1.1
     conditioning: none          # none | kpose (K + poses together; output in the robot frame)
     checkpoint: null
@@ -573,13 +636,15 @@ vision:
     conf_percentile: 40.0       # points below this confidence percentile dropped (authors' export)
     filter_depth_edges: true
     depth_edge_rtol: 0.03
-    voxel_size_rel: 0.006
-    max_points: 2000000
+    voxel_size_rel: 0.0
+    max_points: 10000000
     confidence_percentile: 99.0
 
   mapanything:
+    # MapAnything, weights facebook/map-anything (nc, CC BY-NC 4.0) or
+    # facebook/map-anything-apache (apache, Apache 2.0)
     variant: nc
-    conditioning: none          # none | k | kpose
+    conditioning: k             # none | k | kpose
     checkpoint: null
     resolution_set: 518         # authors' fixed size per aspect: 4:3 -> 518x392
     zoom:          auto
@@ -590,15 +655,21 @@ vision:
     apply_confidence_mask: false
     conf_percentile: 10.0       # only with apply_confidence_mask
     use_amp: true
-    voxel_size_rel: 0.006
-    max_points: 2000000
+    voxel_size_rel: 0.0
+    max_points: 10000000
     confidence_percentile: 99.0
 
-
+  # Pairwise models (dust3r, pow3r): the network sees two images at a time;
+  # every ordered pair of scene_graph, then the authors' global alignment (with
+  # k / kpose the intrinsics / poses are fixed there). Same environment as
+  # mast3r (.venv). Shared keys as the feed-forward models above, plus:
+  # scene_graph (auto = complete up to auto_complete_max_views, else swin-5;
+  # memory grows with the pairs), batch_size (pairs per pass), ga_niter /
+  # ga_lr / ga_schedule (alignment, authors' demo), min_conf_thr, clean_depth.
   dust3r:
     # DUSt3R, code in mast3r/dust3r, weights naver/DUSt3R_ViTLarge_BaseDecoder_<variant>
     variant: 512_dpt            # 512_dpt (authors' best) | 512_linear | 224_linear
-    conditioning: none          # none | k | kpose (fixed in the alignment; the network takes RGB only)
+    conditioning: k             # none | k | kpose (fixed in the alignment; the network takes RGB only)
     checkpoint: null            # null = HF repo of the variant; or a local .pth
     scene_graph: auto           # auto | complete | swin-<k> | logwin-<k> | oneref-<i>
     auto_complete_max_views: 25
@@ -612,14 +683,14 @@ vision:
     zoom_max:      2.5
     zoom_margin:   0.9
     center_principal_point: true
-    voxel_size_rel: 0.006
-    max_points: 2000000
+    voxel_size_rel: 0.0
+    max_points: 10000000
     confidence_percentile: 99.0
 
   pow3r:
     # Pow3R, code in pow3r/ (git clone --recursive), weights
     # pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth (bash Setup_env.sh pow3r)
-    conditioning: none          # none | k (rays in input) | kpose (+ relative pose of each pair)
+    conditioning: k             # none | k (rays in input) | kpose (+ relative pose of each pair)
     checkpoint: null            # null = pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth
     fix_rays: full              # authors' demo: full | rays | off
     scene_graph: auto
@@ -634,22 +705,22 @@ vision:
     zoom_max:      2.5
     zoom_margin:   0.9
     center_principal_point: true
-    voxel_size_rel: 0.006
-    max_points: 2000000
+    voxel_size_rel: 0.0
+    max_points: 10000000
     confidence_percentile: 99.0
 
   colmap:
     # Classic COLMAP (pycolmap-cuda12): SIFT, exhaustive matching, incremental
     # mapping, PatchMatch stereo (CUDA). Environment .venv-colmap.
-    conditioning: none          # none (camera estimated) | k (calibrated, fixed) | kpose (+ robot poses: triangulation only)
+    conditioning: k             # none (camera estimated) | k (calibrated, fixed) | kpose (+ robot poses: triangulation only)
     max_image_size: -1          # long side for SIFT and PatchMatch; -1 = full resolution
     max_num_features: 8192      # SIFT features per image (COLMAP default)
     guided_matching: false
     patch_match_window_radius: 5
     patch_match_num_iterations: 5
     min_consistent_views: 2     # depth kept if consistent with >= this many other views
-    voxel_size_rel: 0.006
-    max_points: 2000000
+    voxel_size_rel: 0.0
+    max_points: 10000000
     confidence_percentile: 99.0
     num_threads: -1
 
