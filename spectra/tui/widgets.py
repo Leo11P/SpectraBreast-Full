@@ -30,9 +30,9 @@ class Confirm(ModalScreen[bool]):
     BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(self, text, yes: str = "Yes, go", title: str = "", kind: str = "",
-                 wide: bool = False, extra=None):
+                 wide: bool = False, extra=None, no: str = "Cancel"):
         super().__init__()
-        self.text, self.yes, self.title_text = text, yes, title
+        self.text, self.yes, self.no, self.title_text = text, yes, no, title
         self.kind, self.wide, self.extra = kind, wide, extra
 
     def compose(self) -> ComposeResult:
@@ -47,7 +47,7 @@ class Confirm(ModalScreen[bool]):
             with Horizontal(classes="buttons"):
                 yield Button(self.yes, variant="error" if self.kind == "danger" else "warning",
                              id="yes")
-                yield Button("Cancel", variant="primary", id="no")
+                yield Button(self.no, variant="primary", id="no")
 
     def on_mount(self) -> None:
         self.query_one("#no", Button).focus()

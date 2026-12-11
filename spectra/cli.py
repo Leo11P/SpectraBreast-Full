@@ -1011,10 +1011,13 @@ def selftest_cmd(
     list_tests: bool = typer.Option(False, "--list", help="List the tests and exit."),
     as_json: bool = typer.Option(False, "--json", help="__TEST__ lines for the TUI."),
     yes: bool = typer.Option(False, "--yes", help="Allow the tests that MOVE the robot."),
+    viz: Optional[bool] = typer.Option(None, "--viz/--no-viz",
+                                       help="Rerun recording of the run (default: only if a "
+                                            "Rerun viewer is already open)."),
 ) -> None:
     from . import selftest
     raise typer.Exit(code=selftest.main(tests or [], group=group, list_only=list_tests,
-                                        as_json=as_json, allow_motion=yes))
+                                        as_json=as_json, allow_motion=yes, viz=viz))
 
 
 @app.command("tui", rich_help_panel=_MAIN, help="Terminal UI: hardware status + pipeline.")

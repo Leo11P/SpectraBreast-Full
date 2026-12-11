@@ -212,6 +212,11 @@ class RunTab(Horizontal):
                 yield Static("", id="cmdline")
                 with Horizontal(id="runbar"):
                     yield Button("▶ Run", id="run", variant="success", compact=True)
+                    yield Button("◇ Preview poses  p", id="preview", variant="primary",
+                                 compact=True,
+                                 tooltip="bootstrap on the markers, plan every pose and draw "
+                                         "them in Rerun (red = unreachable). The robot does "
+                                         "not move, nothing is saved.")
                     yield Button("■ Stop command  x", id="stopcmd", variant="warning",
                                  compact=True)
                     yield Static("", classes="spacer")
@@ -271,6 +276,7 @@ class RunTab(Horizontal):
         self.current = pid
         p = BY_ID[pid]
         self.query_one("#opts", Vertical).border_title = f"Options · {p.title}"
+        self.query_one("#preview", Button).display = pid in ("acquire", "full")
         self.query_one("#opts-desc", Static).update(
             f"{p.desc}.  [{MUTED}]Runs on {self.app.compute_where() if p.where == 'compute' else p.where}"
             + (" · uses the camera" if p.camera(self.values[pid]) else "")
@@ -524,6 +530,11 @@ class RunTab(Horizontal):
             self.app.notify("Nothing changed for this pipeline.")
             return
         config_io.save_changes(self.app, ch, title=f"Save as defaults · {BY_ID[self.current].title}")
+
+    @on(Button.Pressed, "#preview")
+    def _preview(self, ev) -> None:
+        ev.stop()
+        self.app.action_preview_poses()
 
     @on(Button.Pressed, "#run")
     def _run(self, ev) -> None:
