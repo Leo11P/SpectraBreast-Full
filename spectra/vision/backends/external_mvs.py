@@ -110,7 +110,7 @@ def write_mvsnet_layout(mvs_dir: Path, names: list[str], out_dir: Path, num_neig
         dmin = float(np.percentile(depths, 1)) * (1 - depth_margin)
         dmax = float(np.percentile(depths, 99)) * (1 + depth_margin)
         cams.append({"K": K, "w2c": w2c, "dmin": dmin, "dmax": dmax})
-        with open(out_dir / "cams" / f"{k:08d}_cam.txt", "w") as f:
+        with open(out_dir / "cams" / f"{k:08d}_cam.txt", "w", encoding="utf-8") as f:
             f.write("extrinsic\n")
             for r in w2c:
                 f.write(" ".join(f"{x:.10f}" for x in r) + "\n")
@@ -119,7 +119,7 @@ def write_mvsnet_layout(mvs_dir: Path, names: list[str], out_dir: Path, num_neig
                 f.write(" ".join(f"{x:.10f}" for x in r) + "\n")
             f.write(f"\n{dmin:.10f} {(dmax - dmin) / 192:.10f} 192 {dmax:.10f}\n")
     pairs = _view_pairs(rec, image_ids, num_neighbors)
-    with open(out_dir / "pair.txt", "w") as f:
+    with open(out_dir / "pair.txt", "w", encoding="utf-8") as f:
         f.write(f"{len(names)}\n")
         for i, nb in enumerate(pairs):
             f.write(f"{i}\n{len(nb)} " + " ".join(f"{j} {s:.4f}" for j, s in nb) + "\n")
@@ -227,11 +227,11 @@ def consistency_filter(depth: np.ndarray, K: np.ndarray, T_world_cam: np.ndarray
 def _run_tool(cmd: list[str], log_path: Path, timeout_s: float, env: dict | None = None) -> None:
     print(f"$ {' '.join(map(str, cmd))}  (log: {log_path.name})")
     t0 = time.time()
-    with open(log_path, "w") as log:
+    with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.run([str(c) for c in cmd], stdout=log, stderr=subprocess.STDOUT,
                               timeout=timeout_s if timeout_s > 0 else None, env=env)
     if proc.returncode != 0:
-        tail = log_path.read_text(errors="replace").splitlines()[-30:]
+        tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
         raise RuntimeError(f"{cmd[0]} failed (exit {proc.returncode}) after {time.time() - t0:.0f} s:\n"
                            + "\n".join(tail))
     print(f"  done in {time.time() - t0:.0f} s")
