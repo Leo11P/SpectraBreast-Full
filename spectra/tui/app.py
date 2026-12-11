@@ -67,6 +67,7 @@ class SpectraTUI(App):
         Binding("escape", "unfocus", "Leave field", show=False),
         Binding("h", "hwcheck", "HW check"),
         Binding("o", "open_results", "Results→Rerun"),
+        Binding("p", "preview_poses", "Preview poses"),
         Binding("v", "viewer", "Viewer"),
         Binding("x", "stop_cmd", "Stop cmd"),
         Binding("ctrl+s", "snapshot", "Snapshot"),
@@ -725,6 +726,17 @@ class SpectraTUI(App):
             self.confirm(text, go, yes="Start", title=p.title, kind="danger" if robot else "")
         else:
             go()
+
+    def action_preview_poses(self) -> None:
+        """`spectra acquire preview`: the planned poses in the Rerun cell view
+        before an acquisition (robot still, nothing saved). Uses the Acquisition
+        pipeline's sample / settings, always with Rerun on."""
+        try:
+            vals = dict(self.query_one(RunTab).values["acquire"])
+        except Exception:
+            vals = {}
+        vals.update(mode="preview", overwrite=False, no_viz=False)
+        self.run_pipeline("acquire", vals)
 
     def _after_acquire(self, args):
         def done(rc):

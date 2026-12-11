@@ -154,7 +154,7 @@ acquisition:
     ip: "192.168.58.2"
     tool: 0            # 0 = flangia nuda (la hand-eye e' riferita alla flangia)
     user: 0
-    vel: 25           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
+    vel: 30           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
     dwell_s: 3       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
                        # confermato la posa centrata (riduce il motion blur)
     pointing_gate_deg: 15   # se alla 1a posa l'asse ottico e' oltre X deg dal
@@ -305,7 +305,6 @@ acquisition:
     poll_hz: 20
     frustum_len_m: 0.025
     memory_limit: "512MB"
-    show_floor: true
     show_camera_frame: true
     show_collision_boxes: true
     camera_pinhole_distance_m: 0.06
@@ -316,7 +315,7 @@ acquisition:
     - name: top_down
       distance_mm: 180
       tilt_deg: 15
-      n_poses: 2
+      n_poses: 4
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0
@@ -325,7 +324,7 @@ acquisition:
     - name: mid_oblique
       distance_mm: 180
       tilt_deg: 30
-      n_poses: 8
+      n_poses: 10
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0
@@ -334,7 +333,7 @@ acquisition:
     - name: close_frontal
       distance_mm: 180
       tilt_deg: 50
-      n_poses: 16
+      n_poses: 0
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0

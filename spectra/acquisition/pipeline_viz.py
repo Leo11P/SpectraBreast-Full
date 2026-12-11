@@ -30,7 +30,8 @@ GOAL
 DESIGN PRINCIPLES
     - rerun_viz.py only holds the logging helpers used here
       (`_log_joint_transforms`, `_log_camera_frame`, `_log_collision_boxes`,
-      `_log_floor`, `_check_urdf_meshes`); this module drives them.
+      `_check_urdf_meshes`); this module drives them. The floor is
+      rerun_hub.log_floor, the same plate as the live viewer.
     - The support modules (`collision_fr5`, the URDF + meshes) live in this
       same folder (spectra/acquisition/, see DEFAULT_VIZ_REPO). All numeric
       parameters (hand-eye, camera box) come from default.yaml[acquisition].
@@ -38,7 +39,7 @@ DESIGN PRINCIPLES
       frame; the URDF robot lives in metres in the `base_link` frame. Like the
       rest of the pipeline, we assume the two base frames coincide:
       we convert mm->m and declare `rr.CoordinateFrame("base_link")` (the same
-      trick rerun_viz uses for aruco/floor/collision boxes), so everything
+      trick rerun_viz uses for aruco/collision boxes), so everything
       is consistent in the same scene as the robot.
     - Any viz error is NOT fatal for the acquisition: a warning is printed
       and the pipeline continues without the viewer.
@@ -134,7 +135,6 @@ class PipelineViz:
         self.memory_limit = str(vcfg.get("memory_limit", DEFAULT_MEMORY_LIMIT))
         self.frustum_len_m = float(vcfg.get("frustum_len_m", DEFAULT_FRUSTUM_LEN_M))
         self.viz_repo = os.path.normpath(vcfg.get("repo_dir", DEFAULT_VIZ_REPO))
-        self.show_floor = bool(vcfg.get("show_floor", True))
         self.show_camera_frame = bool(vcfg.get("show_camera_frame", True))
         self.show_collision_boxes = bool(vcfg.get("show_collision_boxes", True))
         from rerun_hub import CAM_FRUSTUM_M          # same frustum as the live viewer
@@ -205,12 +205,11 @@ class PipelineViz:
         col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
                                               CB.get("margin_mm", 10.0)))
 
-        # rerun_viz: only what _log_camera_frame / _log_floor need
+        # rerun_viz: only what _log_camera_frame needs
         viz.URDF_PATH = urdf_path
         viz.MIN_Z_MM = self.floor_margin_mm
         viz.T_CAM2GRIPPER = T_c2g.copy()
         viz.POLL_HZ = self.poll_hz
-        viz.SHOW_FLOOR = self.show_floor
         viz.SHOW_CAMERA_FRAME = self.show_camera_frame
         viz.SHOW_COLLISION_BOXES = self.show_collision_boxes
         viz.CAM_PINHOLE_DISTANCE_M = self.cam_pinhole_distance_m
@@ -298,8 +297,7 @@ class PipelineViz:
                       "robot camera/collision box disabled")
                 self.col_model = None
 
-            if viz.SHOW_FLOOR:
-                viz._log_floor(viz.MIN_Z_MM)
+            rerun_hub.log_floor(rr, viz.WORLD_ROOT)     # same plate as the live viewer
 
             self._log_target_cube(centroid_mm)    # cube + tolerances (persistent)
             self.ready = True

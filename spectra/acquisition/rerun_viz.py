@@ -4,7 +4,7 @@ rerun_viz.py
 =============
 Rerun logging helpers for the FR5 robot, used by pipeline_viz.py during an
 acquisition: URDF joint transforms, flange camera frame + pinhole, camera
-collision box, floor grid, URDF mesh check.
+collision box, URDF mesh check (the floor is rerun_hub.log_floor).
 
 Module-level values below are defaults; pipeline_viz.py overwrites them from
 default.yaml[acquisition] before logging. Does NOT import rerun at module
@@ -20,7 +20,6 @@ import numpy as np
 # ============ defaults (overwritten by pipeline_viz from default.yaml[acquisition]) ============
 URDF_PATH = None
 POLL_HZ = 15
-SHOW_FLOOR = True
 SHOW_CAMERA_FRAME = True
 SHOW_COLLISION_BOXES = True
 MIN_Z_MM = 120.0
@@ -28,7 +27,6 @@ T_CAM2GRIPPER = np.eye(4)
 PINHOLE_K = None                  # 3x3 intrinsics for the live pinhole (None = generic guess)
 CAM_PINHOLE_DISTANCE_M = 0.075
 COLLISION_EDGE_RADIUS_M = 0.0015  # collision box border (Boxes3D)
-FLOOR_LINE_RADIUS_M = -1.5        # floor grid lines (negative = screen px)
 PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
 
 PACKAGE_PREFIX = "package://fairino_description/"
@@ -78,28 +76,6 @@ def _check_urdf_meshes(urdf_path):
             + f"\n\nCopy the STL files into fairino_description/meshes/ as described in:\n"
             f"  {os.path.normpath(readme)}"
         )
-
-
-def _log_floor(min_z_mm, extent_m=1.5):
-    import rerun as rr
-
-    z = float(min_z_mm) / 1000.0
-    s = extent_m
-    grid = []
-    n = 10
-    step = 2 * s / n
-    for i in range(n + 1):
-        t = -s + i * step
-        grid.append([[t, -s, z], [t, s, z]])
-        grid.append([[-s, t, z], [s, t, z]])
-    rr.log(
-        f"{WORLD_ROOT}/floor",
-        # Grid is defined in base_link coordinates; declare the frame so it
-        # resolves to the view target (same fix as arucos/collision box).
-        rr.CoordinateFrame("base_link"),
-        rr.LineStrips3D(grid, colors=[[180, 180, 180, 120]], radii=FLOOR_LINE_RADIUS_M),
-        static=True,
-    )
 
 
 def _log_joint_transforms(urdf_tree, joints_deg):
