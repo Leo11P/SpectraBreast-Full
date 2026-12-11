@@ -67,6 +67,7 @@ class SpectraTUI(App):
         Binding("escape", "unfocus", "Leave field", show=False),
         Binding("h", "hwcheck", "HW check"),
         Binding("o", "open_results", "Results→Rerun"),
+        Binding("p", "preview_poses", "Preview poses"),
         Binding("v", "viewer", "Viewer"),
         Binding("x", "stop_cmd", "Stop cmd"),
         Binding("ctrl+s", "snapshot", "Snapshot"),
@@ -87,6 +88,11 @@ class SpectraTUI(App):
         # shared by every pipeline; passed as --set, or saved first when needed
         self.overrides: dict[str, object] = {}
         self._saved_vals: tuple | None = None
+        # the default sample of this session: its date-time signature (not the
+        # last sample of default.yaml). An acquisition with it asks once first.
+        self.default_sample = time.strftime("%Y%m%d_%H%M")
+        self._sample_ok: set[str] = set()          # default names the user chose to keep
+        self.set_override("sample_name", self.default_sample)
         self.ping = {"robot": ("off", "…", ""), "camera": ("off", "…", ""),
                      "mufasa": ("off", "", 0.0)}
         self._starting = False
@@ -701,6 +707,24 @@ class SpectraTUI(App):
                       "command starts.")
             return
         ctx = self.run_context()
+        saves = ((pid == "acquire" and values.get("mode") == "run")
+                 or (pid == "full" and "acquisition" in ctx["stages"]
+                     and not (values.get("preview") or values.get("dry"))))
+        name = ctx.get("sample") or ""
+        if saves and name == self.default_sample and name not in self._sample_ok:
+            def answer(keep):
+                if keep:
+                    self._sample_ok.add(name)
+                    self.run_pipeline(pid, values)
+                else:
+                    self.focus_sample()
+            self.push_screen(Confirm(
+                f"The sample name is still the default, [b]{name}[/b] (date and time of this "
+                "session): the images and poses go to DATA/input_vision/" + name + "/.\n\n"
+                "Keep it, or go back and type the sample's name (Sample name, in the "
+                "settings of this pipeline)?", yes=f"Keep {name}", title="Sample name",
+                no="Rename"), answer)
+            return
         args = p.build(values, ctx) + self.override_args(pid)
         title = "spectra " + " ".join(a for a in args if not a.startswith("vision.rerun"))
         title = title.replace("--set ", "")
@@ -725,6 +749,27 @@ class SpectraTUI(App):
             self.confirm(text, go, yes="Start", title=p.title, kind="danger" if robot else "")
         else:
             go()
+
+    def action_preview_poses(self) -> None:
+        """`spectra acquire preview`: the planned poses in the Rerun cell view
+        before an acquisition (robot still, nothing saved). Uses the Acquisition
+        pipeline's sample / settings, always with Rerun on."""
+        try:
+            vals = dict(self.query_one(RunTab).values["acquire"])
+        except Exception:
+            vals = {}
+        vals.update(mode="preview", overwrite=False, no_viz=False)
+        self.run_pipeline("acquire", vals)
+
+    def focus_sample(self) -> None:
+        """The Run tab's Sample name field, focused with its text selected."""
+        try:
+            self.action_tab("run")
+            w = self.query_one("#rp-sample_name", Input)
+            w.focus()
+            w.select_all()
+        except Exception:
+            self.notify("Type the sample name in the pipeline's settings (Sample name).")
 
     def _after_acquire(self, args):
         def done(rc):

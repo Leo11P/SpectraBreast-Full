@@ -143,6 +143,9 @@ Button.sel { background: $primary 35%; text-style: bold; }
 #jstep { width: 6; }
 #spd-in { width: 10; }
 #pose-name { width: 1fr; max-width: 24; }
+#mv-acc, #mv-jerk { width: 8; }
+.mv-lab { margin: 0 1; color: $text-muted; }
+#mv-row.changed .mv-lab { color: $warning; }
 #speedval { width: 9; content-align: center middle; text-style: bold; }
 #poses { height: 6; border: none; background: $surface; }
 #jogpad { height: auto; }

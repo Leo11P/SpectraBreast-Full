@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Undo scripts/net_up.sh: remove the robot alias and restore kern.ipc.maxsockbuf.
+# Undo scripts/net_up.sh: remove the robot alias (and the camera alias if it added
+# one) and restore kern.ipc.maxsockbuf.
 # Safe to run any number of times. Usage: sudo scripts/net_down.sh
 # Ubuntu / other Linux: same job, other tools (NetworkManager or iproute2)
 if [[ "$(uname -s)" == "Linux" ]]; then
@@ -26,6 +27,14 @@ done
 if [[ -f "$STATE" ]]; then
     # shellcheck disable=SC1090
     source "$STATE"
+    # the camera alias, only if net_up.sh added it (never the service's own address)
+    if [[ -n "${CAM_ALIAS:-}" ]]; then
+        for i in $(ifconfig -l); do
+            if ifconfig "$i" 2>/dev/null | grep -q "inet $CAM_ALIAS "; then
+                ifconfig "$i" -alias "$CAM_ALIAS" && echo "removed $CAM_ALIAS from $i"
+            fi
+        done
+    fi
     [[ -n "${MAXSOCKBUF:-}" ]] && sysctl -w kern.ipc.maxsockbuf="$MAXSOCKBUF" >/dev/null \
         && echo "restored kern.ipc.maxsockbuf=$MAXSOCKBUF"
     rm -f "$STATE"
