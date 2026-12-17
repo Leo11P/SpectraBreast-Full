@@ -66,7 +66,7 @@ def _import_vggt_omega():
     except ModuleNotFoundError as exc:
         raise RuntimeError(
             f"VGGT-Omega is not installed ({exc}). Install it in this back-end's environment: "
-            "bash Setup_env.sh vggt_omega (or: UV_PROJECT_ENVIRONMENT=.venv-vggt_omega "
+            "bash spectra/scripts/2RunOnMufasa/Setup_env.sh vggt_omega (or: UV_PROJECT_ENVIRONMENT=.venv-vggt_omega "
             "uv sync --extra processing --extra vggt-omega)."
         ) from exc
     return VGGTOmega, _balanced_target_shape, _max_size_target_shape, encoding_to_camera

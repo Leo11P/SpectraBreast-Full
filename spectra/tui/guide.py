@@ -21,7 +21,7 @@ def readiness(raw: dict) -> str:
     add((acq_dir / "fairino" / "Robot.py").exists(), "Fairino SDK (Robot.py)", "README §1.7")
     add((acq_dir / "fairino_description" / "urdf" / "fairino5_v6.urdf").exists(),
         "FR5 URDF + meshes (collision checks, 3D view)",
-        "uv run python scripts/get_fairino_urdf.py")
+        "uv run python spectra/scripts/get_fairino_urdf.py")
     kind = str((acq.get("camera") or {}).get("type") or "realsense")
     if kind == "gc1020c":
         import importlib.util
@@ -39,6 +39,14 @@ def readiness(raw: dict) -> str:
         f"{kind} intrinsics", "Run → Camera calibration")
     add((cal / "calibration" / "cam2gripper.txt").exists(), f"{kind} hand-eye (cam2gripper)",
         "Run → Camera calibration")
+    hsi = ((raw.get("calibration") or {}).get("hsi") or {})
+    hsi_out = (Path(os.path.expanduser(str(hsi["output_dir"]))) if hsi.get("output_dir") else
+               (Path(os.path.expanduser(str(hsi["data_dir"]))) if hsi.get("data_dir")
+                else data / "HSI_calibration") / "output" / "intrinsics")
+    if not hsi_out.is_absolute():
+        hsi_out = REPO / hsi_out
+    add((hsi_out / "intrinsics_opencv.json").exists(), "HSI camera intrinsics",
+        "Run → Camera calibration → HSI camera intrinsics")
     sample = str(raw.get("sample_name") or "?")
     n = results.sample_images(data, sample)
     add(n > 0, f"sample `{sample}` acquired ({n} images)", "Run → Acquisition")

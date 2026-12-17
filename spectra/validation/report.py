@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -74,6 +74,11 @@ def row_of(r: dict) -> dict:
     for k in ("backend_s", "total_s", "backend_peak_vram_gb"):
         if (r.get("timings") or {}).get(k) is not None:
             row[f"time.{k}"] = float(r["timings"][k])
+    dd = (r.get("fiducials") or {}).get("distances") or {}
+    for k in ("n_fiducials", "n_pairs", "delta_mean_mm", "delta_std_mm", "delta_max_mm", "kappa",
+              "scale_error_pct", "kappa_loo_std", "scale_error_loo_std_pct"):
+        if isinstance(dd.get(k), (int, float)):
+            row[f"distances.{k}"] = float(dd[k])
     v = r.get("views") or {}
     for k in ("n_views", "n_views_seeing_phantom", "azimuth_coverage_deg"):
         if k in v:
@@ -199,8 +204,16 @@ def _sample_rows(metrics: dict) -> List[tuple]:
             + [("Bersagli (fiducials)",),
                ("Found", "n", "fiducials.n_found", 1), ("In the STL", "n", "fiducials.n", 1),
                ("Error RMSE", "mm", "fiducials.norm_rmse_mm", 1),
+               ("Error mean", "mm", "fiducials.norm_mean_mm", 1),
+               ("Error std", "mm", "fiducials.norm_std_mm", 1),
                ("Error median", "mm", "fiducials.norm_median_mm", 1),
                ("Error max", "mm", "fiducials.norm_max_mm", 1),
+               ("|e_x| mean", "mm", "fiducials.abs_x_mean_mm", 1),
+               ("|e_x| std", "mm", "fiducials.abs_x_std_mm", 1),
+               ("|e_y| mean", "mm", "fiducials.abs_y_mean_mm", 1),
+               ("|e_y| std", "mm", "fiducials.abs_y_std_mm", 1),
+               ("|e_z| mean", "mm", "fiducials.abs_z_mean_mm", 1),
+               ("|e_z| std", "mm", "fiducials.abs_z_std_mm", 1),
                ("Along the normal, RMSE", "mm", "fiducials.normal_rmse_mm", 1),
                ("Along the normal, mean (+ = outside)", "mm", "fiducials.normal_mean_signed_mm", 1),
                ("In the surface plane, RMSE", "mm", "fiducials.in_plane_rmse_mm", 1)])
@@ -372,6 +385,44 @@ def write_sample_xlsx(path: Path, r: dict) -> str:
         widths(ws, [5, 30, 8, 8, 12] + [10] * (len(cols) - 5))
         ws.freeze_panes = "C2"
 
+    # ------------------------------------------- Distances between bersagli --
+    dd = fid.get("distances") or {}
+    if dd.get("n_pairs"):
+        ws = wb.create_sheet("Distanze bersagli")
+        ws.cell(1, 1, "Distances between bersagli (no alignment: measured vs CAD)").font = sec_font
+        summ = [("Bersagli found", "n", dd.get("n_fiducials")), ("Pairs", "n", dd.get("n_pairs")),
+                ("delta mean", "mm", dd.get("delta_mean_mm")), ("delta std", "mm", dd.get("delta_std_mm")),
+                ("delta max", "mm", dd.get("delta_max_mm")), ("kappa", "mm/mm", dd.get("kappa")),
+                ("Scale error kappa - 1", "%", dd.get("scale_error_pct")),
+                ("kappa leave-one-out std", "mm/mm", dd.get("kappa_loo_std")),
+                ("Scale error leave-one-out std", "%", dd.get("scale_error_loo_std_pct"))]
+        for i, (label, unit, x) in enumerate(summ, start=2):
+            ws.cell(i, 1, label)
+            ws.cell(i, 2, unit)
+            num(ws.cell(i, 3), x, "%" if unit == "%" else "mm/mm" if unit == "mm/mm" else unit)
+            if unit == "mm/mm":
+                ws.cell(i, 3).number_format = "0.00000"
+        row0 = len(summ) + 3
+        header(ws, row0, ["i", "j", "Measured (mm)", "CAD (mm)", "|delta| (mm)"])
+        for k, pr in enumerate(dd.get("pairs") or [], start=row0 + 1):
+            for j, x in enumerate((pr["i"], pr["j"], pr["measured_mm"], pr["cad_mm"], pr["delta_mm"]),
+                                  start=1):
+                num(ws.cell(k, j), x, "n" if j <= 2 else "mm")
+                if j >= 3:
+                    ws.cell(k, j).number_format = "0.000"
+        loo = dd.get("kappa_loo") or {}
+        if loo:
+            c0 = 7
+            ws.cell(row0, c0, "Left out").font = head_font
+            ws.cell(row0, c0).fill = head_fill
+            ws.cell(row0, c0 + 1, "kappa - 1 (%)").font = head_font
+            ws.cell(row0, c0 + 1).fill = head_fill
+            for k, (m, kv) in enumerate(loo.items(), start=row0 + 1):
+                ws.cell(k, c0, int(m))
+                num(ws.cell(k, c0 + 1), 100.0 * (kv - 1.0), "%")
+                ws.cell(k, c0 + 1).number_format = "0.00"
+        widths(ws, [30, 8, 14, 12, 12, 4, 10, 14])
+
     # ---------------------------------------------------- Error vs height --
     if names and (r["metrics"][names[0]].get("height") or {}).get("bins"):
         ws = wb.create_sheet("Error vs height")
@@ -437,6 +488,131 @@ def write_sample_xlsx(path: Path, r: dict) -> str:
         ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
     wb.save(path)
     return Path(path).name
+
+
+# --------------------------------------------- paper: one row per phantom --
+#: (column, unit, source, dotted key). Source: "rec" = metrics[primary] of the
+#: vision validation, "dist" = its fiducials.distances, "tg" = targets.rgb and
+#: "tre" = the leave-one-marker-out block of the registration validation.
+PAPER_COLUMNS = [
+    ("Rec RMSE", "mm", "rec", "fiducials.norm_rmse_mm"),
+    ("Rec |X| mean", "mm", "rec", "fiducials.abs_x_mean_mm"),
+    ("Rec |X| std", "mm", "rec", "fiducials.abs_x_std_mm"),
+    ("Rec |Y| mean", "mm", "rec", "fiducials.abs_y_mean_mm"),
+    ("Rec |Y| std", "mm", "rec", "fiducials.abs_y_std_mm"),
+    ("Rec |Z| mean", "mm", "rec", "fiducials.abs_z_mean_mm"),
+    ("Rec |Z| std", "mm", "rec", "fiducials.abs_z_std_mm"),
+    ("Rec max", "mm", "rec", "fiducials.norm_max_mm"),
+    ("Rec bersagli found", "n", "rec", "fiducials.n_found"),
+    ("Dist delta mean", "mm", "dist", "delta_mean_mm"),
+    ("Dist delta max", "mm", "dist", "delta_max_mm"),
+    ("Dist kappa-1", "%", "dist", "scale_error_pct"),
+    ("Dist kappa-1 LOO std", "%", "dist", "scale_error_loo_std_pct"),
+    ("Dist pairs", "n", "dist", "n_pairs"),
+    ("Tgt 3D mean", "mm", "tg", "err3d_mm.mean"),
+    ("Tgt 3D std", "mm", "tg", "err3d_mm.std"),
+    ("Tgt |XY| mean", "mm", "tg", "err_xy_mm.mean"),
+    ("Tgt |XY| std", "mm", "tg", "err_xy_mm.std"),
+    ("Tgt |Z| mean", "mm", "tg", "err_z_abs_mm.mean"),
+    ("Tgt |Z| std", "mm", "tg", "err_z_abs_mm.std"),
+    ("Tgt max", "mm", "tg", "err3d_mm.max"),
+    ("Tgt slope b", "mm/mm", "tg", "err_xy_vs_height.b_mm_per_mm"),
+    ("Tgt intercept a", "mm", "tg", "err_xy_vs_height.a_mm"),
+    ("Tgt r", "", "tg", "err_xy_vs_height.r"),
+    ("Tgt n", "n", "tg", "n"),
+    ("TRE 3D mean", "mm", "tre", "err3d_mm.mean"),
+    ("TRE |XY| mean", "mm", "tre", "err_xy_mm.mean"),
+    ("TRE max", "mm", "tre", "err3d_mm.max"),
+    ("TRE |Z| mean", "mm", "tre", "err_z_abs_mm.mean"),
+    ("Markers used", "n", "tre", "n_markers"),
+]
+
+
+def paper_tables(cfg) -> Optional[Path]:
+    """RESULTS/_validation/paper_tables.xlsx (+ .json): one row per phantom
+    (the run of results_date when there is one, else the newest; model of
+    vision.backend), then mean and std over the phantoms."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    backend = str(cfg.vision.backend)
+    vis = [r for r in collect(cfg.results_root, "vision") if str(r.get("model", "")).startswith(backend)]
+    regs = {}
+    for p in sorted(Path(cfg.results_root).glob("*/*/*/validation/registration/metrics.json")):
+        try:
+            g = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        regs[(p.parents[4].name, g.get("sample"))] = g
+    date = cfg.results_date
+    by_phantom: Dict[str, dict] = {}
+    for r in sorted(vis, key=lambda r: _date(r["date"])):
+        ph = r.get("phantom") or r.get("sample")
+        cur = by_phantom.get(ph)
+        if cur is None or (r["date"] == date) >= (cur["date"] == date):
+            by_phantom[ph] = r
+    if not by_phantom:
+        return None
+    rows = []
+    for ph, r in sorted(by_phantom.items()):
+        g = regs.get((r["date"], r["sample"])) or {}
+        src = {"rec": (r.get("metrics") or {}).get(r.get("primary_alignment")) or {},
+               "dist": (r.get("fiducials") or {}).get("distances") or {},
+               "tg": (g.get("targets") or {}).get("rgb") or {},
+               "tre": {**(g.get("tre") or {}),
+                       "n_markers": len((g.get("markers") or {}).get("used") or []) or None}}
+        row = {"Phantom": ph, "Sample": r["sample"], "Date": r["date"], "Model": r.get("model"),
+               "Alignment": r.get("primary_alignment"),
+               "Registration": "yes" if g else "missing"}
+        for col, _, s, key in PAPER_COLUMNS:
+            x = _get(src[s], key)
+            row[col] = float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+        rows.append(row)
+    agg = []
+    for name, f in (("mean", np.mean), ("std", lambda a: np.std(a, ddof=1) if a.size > 1 else 0.0)):
+        a = {"Phantom": f"{name} over phantoms"}
+        for col, *_ in PAPER_COLUMNS:
+            v = np.array([r[col] for r in rows if r[col] is not None], dtype=float)
+            a[col] = float(f(v)) if v.size else None
+        agg.append(a)
+
+    out_dir = Path(cfg.results_root) / "_validation"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    xlsx = out_dir / "paper_tables.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Per phantom"
+    cols = list(rows[0])
+    ws.append(cols)
+    ws.append(["", "", "", "", "", "unit"] + [u for _, u, *_ in PAPER_COLUMNS])
+    for c in ws[1]:
+        c.font, c.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", start_color="305496")
+    for r in rows + agg:
+        ws.append([round(v, 4) if isinstance(v, float) else v for v in (r.get(c) for c in cols)])
+    for c in ws[ws.max_row - 1] + ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for i, c in enumerate(cols, start=1):
+        ws.column_dimensions[ws.cell(1, i).column_letter].width = max(9, min(22, len(c) + 2))
+    ws.freeze_panes = "B3"
+    notes = wb.create_sheet("Notes")
+    for line in (
+            "Rec: bersagli of the vision validation, alignment = primary (icp); e = measured - T q_CAD, "
+            "output frame; RMSE / max of |e|, mean and std of |e_x|, |e_y|, |e_z| over the bersagli.",
+            "Dist: pairs of bersagli, measured vs CAD distance (no alignment); kappa = sum(d^ d)/sum(d^2); "
+            "LOO std = leave-one-fiducial-out.",
+            "Tgt: registration of the bersagli (homography on all markers + 3D lookup) - their RGB "
+            "measurement (vision validation of the same run); |e_xy| = a + b h, h = height of the reference.",
+            "TRE: marker corners, leave-one-marker-out homography; Markers used = markers in the HSI image "
+            "and in the vision JSON.",
+            "mean / std over phantoms: one value per phantom, std with ddof = 1."):
+        notes.append([line])
+    notes.column_dimensions["A"].width = 140
+    wb.save(xlsx)
+    (out_dir / "paper_tables.json").write_text(json.dumps({"rows": rows, "aggregate": agg,
+                                                           "units": {c: u for c, u, *_ in PAPER_COLUMNS}},
+                                                          indent=2), encoding="utf-8")
+    print(f"[validation] paper tables, {len(rows)} phantoms -> {xlsx}")
+    return xlsx
 
 
 def summarize(cfg, modality: str = "vision") -> Path:

@@ -169,4 +169,11 @@ def run_summary(cfg, modalities=MODALITIES) -> dict[str, Any]:
             if list(modalities) == [m]:
                 raise
             print(f"{exc}")
+    if set(MODALITIES) <= set(modalities):
+        from .report import paper_tables
+
+        try:
+            out["paper"] = paper_tables(cfg)
+        except Exception as exc:            # the summaries are written already
+            print(f"[validation] paper_tables.xlsx not written: {type(exc).__name__}: {exc}")
     return out

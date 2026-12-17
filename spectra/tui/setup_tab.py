@@ -18,6 +18,10 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
+# "no selection" of a Select: Select.NULL since Textual 0.86 (it was Select.BLANK;
+# in Textual 8 Select.BLANK is Widget.BLANK = False, an illegal value)
+NO_SELECTION = getattr(Select, "NULL", None) or Select.BLANK
+
 from . import config_io, schema, yaml_edit
 from .theme import ERR, MUTED, OK, WARN
 from .widgets import Confirm, card
@@ -132,7 +136,7 @@ class SetupTab(Vertical):
             opts = list(f.options)
             if v is not None and str(v) not in opts:
                 opts = [str(v)] + opts
-            w = Select([(o, o) for o in opts], value=str(v) if v is not None else Select.BLANK,
+            w = Select([(o, o) for o in opts], value=str(v) if v is not None else NO_SELECTION,
                        allow_blank=v is None, id=wid, compact=True)
         elif f.kind == "stages":
             chosen = list(v or [])
@@ -151,7 +155,10 @@ class SetupTab(Vertical):
         b = str(self.cur.get("vision.backend") or "")
         for f in schema.backend_fields(b):
             if f.path not in self.orig:
-                self.orig[f.path] = self._get(f.path)
+                v = self._get(f.path)
+                if v is None:           # no section in default.yaml: the code's default
+                    v = self.app.saved_values().get(f.path)
+                self.orig[f.path] = v
                 self.cur.setdefault(f.path, self.orig[f.path])
             f.label = f"  ↳ {b} {f.label}"
             await box.mount(self._row(f))
@@ -272,7 +279,7 @@ class SetupTab(Vertical):
     @on(Select.Changed)
     def _sel(self, ev: Select.Changed) -> None:
         f = next((f for p, f in self._all_fields().items() if _wid(p) == ev.select.id), None)
-        if f is None or ev.value is Select.BLANK:
+        if f is None or ev.value is NO_SELECTION:
             return
         if self.cur.get(f.path) != ev.value:
             self._set(f.path, ev.value)

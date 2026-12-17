@@ -32,6 +32,7 @@ COLLISION_EDGE_RADIUS_M = 0.0015  # collision box border (Boxes3D)
 FLOOR_LINE_RADIUS_M = -1.5        # floor grid lines (negative = screen px)
 PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
 PROBE_TIP_FLANGE_M = None         # probe tip in the flange frame (m), None = no probe mounted
+PROBE_TIP_FLANGE_R = None         # its orientation (3x3, tcp.json), None = the flange axes
 TOOL_MESH_COLOR = [255, 165, 0, 90]   # end-effector CAD meshes (semi-transparent)
 PROBE_TIP_AXIS_M = 0.02           # length of the probe tip axes
 
@@ -199,7 +200,8 @@ def _log_collision_boxes(col_model, joints_deg):
                    static=True)
             _LOGGED_MESHES.add(frame)
     if PROBE_TIP_FLANGE_M is not None:
-        T_tip = col_model.T_flange2tcp @ np.block([[np.eye(3), np.asarray(PROBE_TIP_FLANGE_M, float).reshape(3, 1)],
+        R_tip = np.eye(3) if PROBE_TIP_FLANGE_R is None else np.asarray(PROBE_TIP_FLANGE_R, float)
+        T_tip = col_model.T_flange2tcp @ np.block([[R_tip, np.asarray(PROBE_TIP_FLANGE_M, float).reshape(3, 1)],
                                                    [np.zeros((1, 3)), np.ones((1, 1))]])
         entity = f"{WORLD_ROOT}/collision/probe_tip"
         rr.log(entity, rr.Transform3D(translation=T_tip[:3, 3], mat3x3=T_tip[:3, :3],

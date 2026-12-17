@@ -149,7 +149,7 @@ def check_remote_env(sftp, r, full):
     spec, venv, _ = backend_env(full)
     if not r_isfile(sftp, posixpath.join(r["repo_dir"], venv, "pyvenv.cfg")):
         raise SystemExit(f"[remote] {r['repo_dir']}/{venv} (environment of vision.backend "
-                         f"{spec.name}) not found on Mufasa: run `bash Setup_env.sh {spec.name}` "
+                         f"{spec.name}) not found on Mufasa: run `bash spectra/scripts/2RunOnMufasa/Setup_env.sh {spec.name}` "
                          "on the login node first (README §2.2)")
 
 

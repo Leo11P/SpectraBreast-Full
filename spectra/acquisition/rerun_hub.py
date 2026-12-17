@@ -76,8 +76,8 @@ ROBOT_EYE = dict(position=[1.6, 1.6, 1.1], look_target=[0.0, 0.0, 0.35])
 #: the 3D view draws only the robot's visual meshes: the collision ones (the
 #: plain STLs, uncoloured = white) would sit on the same surfaces and z-fight
 ROBOT_HIDDEN = ["/world/fairino5_v6_robot/collision_geometries/**"]
-PAINTED_URDF_NAME = "fairino5_v6_painted.urdf"   # scripts/paint_fr5_urdf.py
-#: visual names used by the plain URDF and by scripts/paint_fr5_urdf.py
+PAINTED_URDF_NAME = "fairino5_v6_painted.urdf"   # spectra/scripts/paint_fr5_urdf.py
+#: visual names used by the plain URDF and by spectra/scripts/paint_fr5_urdf.py
 KNOWN_VISUAL_PARTS = ("visual_0", "body", "ring", "chamfer", "sticker")
 
 

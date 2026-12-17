@@ -70,7 +70,7 @@ def _load_model(pcfg: Pi3Config, conditioned: bool, device):
         else:
             from pi3.models.pi3 import Pi3 as Model
     except ModuleNotFoundError as exc:
-        raise RuntimeError(f"Pi3 is not installed ({exc}): bash Setup_env.sh pi3 "
+        raise RuntimeError(f"Pi3 is not installed ({exc}): bash spectra/scripts/2RunOnMufasa/Setup_env.sh pi3 "
                            "(or uv sync --extra processing --extra pi3 in .venv-pi3).") from exc
     src = resolve_hf_or_path(pcfg.checkpoint or REPOS[pcfg.variant])
     if src.endswith(".safetensors") and Path(src).is_file():

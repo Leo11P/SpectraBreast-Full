@@ -203,6 +203,13 @@ EXTRA: list[Field] = [
           lo=1, hi=200, help="calibration.acquisition.n_val_target"),
     Field("calibration.hand_eye.method", "Hand-eye method", "choice", "Calibration",
           help="calibration.hand_eye.method"),
+    Field("calibration.hsi.chessboard.square_size_mm", "HSI chessboard square (mm)", "float",
+          "Calibration", lo=0.1, hi=200, help="calibration.hsi.chessboard.square_size_mm"),
+    Field("calibration.hsi.charuco.square_size_mm", "HSI ChArUco square (mm)", "float",
+          "Calibration", lo=0.1, hi=200, help="calibration.hsi.charuco.square_size_mm"),
+    Field("calibration.hsi.charuco.marker_size_mm", "HSI ChArUco marker (mm)", "float",
+          "Calibration", lo=0.1, hi=200,
+          help="smaller than the square; the marker/square RATIO must be exact"),
 ]
 
 VARIANT = "@variant"          # the selected model's variant / conditioning keys
@@ -240,9 +247,15 @@ PIPELINE_PARAMS: dict[str, dict] = {
                  "advanced": ["validation.vision", "validation.registration"]},
     "calibrate": {"main": ["calibration.board.square_size_mm",
                            "calibration.acquisition.n_calib_target",
-                           "calibration.acquisition.n_val_target", "calibration.hand_eye.method"],
+                           "calibration.acquisition.n_val_target", "calibration.hand_eye.method",
+                           "calibration.hsi.chessboard.square_size_mm",
+                           "calibration.hsi.charuco.square_size_mm",
+                           "calibration.hsi.charuco.marker_size_mm"],
                   "advanced": ["calibration.intrinsics", "calibration.hand_eye",
-                               "calibration.acquisition", "calibration.camera"]},
+                               "calibration.acquisition", "calibration.camera",
+                               "calibration.hsi"],
+                  "note": "HSI intrinsics: board corners / squares / flags are lists, "
+                          "edit them in the YAML (calibration.hsi)"},
     "space": {"main": [], "advanced": []},
 }
 

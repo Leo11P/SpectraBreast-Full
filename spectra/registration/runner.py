@@ -340,6 +340,7 @@ def _run_single_or_roi(
     """Single / ROI path — mirrors the second half of legacy main.py."""
     from .pipeline import load_mesh, save_render, save_turbo_render
     from .pipeline_roi import run_full_pipeline_roi
+    from .pnp import pnp_settings
 
     res_pc = cfg.render.resolution_mm_per_px
     res_reg = cfg.render.resolution_reg_mm_per_px
@@ -436,6 +437,8 @@ def _run_single_or_roi(
         sample_name              = sample_name,
         precomputed_render       = precomputed_render,
         precomputed_render_reg   = precomputed_render_reg,
+        pnp_cfg                  = pnp_settings(cfg),
+        lookup_method            = cfg.lookup,
     )
     elapsed = time.time() - t0          # = registration + export (timer post-render)
     _reg_total = _t_render_total + elapsed   # render GPU + pipeline/export

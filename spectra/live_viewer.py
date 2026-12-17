@@ -43,7 +43,7 @@ for p in (ACQ, ACQ / "fairino"):
 
 URDF = ACQ / "fairino_description" / "urdf" / "fairino5_v6.urdf"
 # 3D view only: same robot with the orange joint rings as separate meshes
-# (scripts/paint_fr5_urdf.py); falls back to the plain URDF. Collision: URDF.
+# (spectra/scripts/paint_fr5_urdf.py); falls back to the plain URDF. Collision: URDF.
 URDF_VIEW = URDF.with_name("fairino5_v6_painted.urdf")
 URDF_VIEW = URDF_VIEW if URDF_VIEW.exists() else URDF
 W = "world"

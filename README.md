@@ -99,7 +99,7 @@ packages as `mast3r` and share its environment:
 | `pow3r` | `.venv` | `processing`, `mast3r` | clone in `pow3r/` (§1.2) |
 | `colmap` | `.venv-colmap` | `processing`, `colmap` | `pycolmap-cuda12` wheel (Linux x86_64, CUDA) |
 
-On Mufasa `bash Setup_env.sh <model>` builds it (§2.2) and every job runs in the
+On Mufasa `bash spectra/scripts/2RunOnMufasa/Setup_env.sh <model>` builds it (§2.2) and every job runs in the
 environment of the model in its config. Locally, select it with
 `UV_PROJECT_ENVIRONMENT`, e.g.
 `UV_PROJECT_ENVIRONMENT=.venv-vggt_omega uv sync --extra processing --extra vggt-omega`.
@@ -363,7 +363,7 @@ through Allied Vision **Vimba X**:
 Step by step, from a fresh laptop to the TUI driving the cell (camera driver,
 network scripts per OS, URDF, calibration, Mufasa key):
 [docs/SETUP_NEW_PC.md](docs/SETUP_NEW_PC.md). The URDF + meshes come from
-`uv run python scripts/get_fairino_urdf.py` on every OS (pinned files).
+`uv run python spectra/scripts/get_fairino_urdf.py` on every OS (pinned files).
 
 #### macOS robot PC (Apple Silicon)
 
@@ -381,8 +381,8 @@ Network (robot `192.168.58.2`, camera `192.168.1.121`, same switch, USB adapter
 (`192.168.1.50/24`); the robot subnet is a temporary alias:
 
 ```bash
-sudo scripts/net_up.sh     # adds 192.168.58.50/24 to the adapter (gone on unplug/reboot)
-sudo scripts/net_down.sh   # removes it
+sudo spectra/scripts/net_up.sh     # adds 192.168.58.50/24 to the adapter (gone on unplug/reboot)
+sudo spectra/scripts/net_down.sh   # removes it
 uv run spectra hwcheck     # network + robot (joints, safety) + camera (fps), read-only
 uv run spectra tui         # terminal UI + one Rerun window: 1 Run · 2 Robot · 3 Setup ·
                            # 4 Tests · 5 Logs · 6 Guide; live status pills and STOP on top
@@ -428,11 +428,11 @@ git clone https://github.com/jenicek/asmk.git mast3r/asmk
 ### 2.2 Run the setup script
 
 ```bash
-bash Setup_env.sh                # = mast3r -> .venv        (run on the LOGIN node, NOT via sbatch)
-bash Setup_env.sh vggt_omega     #          -> .venv-vggt_omega
-bash Setup_env.sh dust3r         #          -> .venv (as mast3r) + DUSt3R weights
-bash Setup_env.sh pow3r          #          -> .venv (as mast3r) + Pow3R checkpoint
-bash Setup_env.sh colmap         #          -> .venv-colmap
+bash spectra/scripts/2RunOnMufasa/Setup_env.sh                # = mast3r -> .venv        (run on the LOGIN node, NOT via sbatch)
+bash spectra/scripts/2RunOnMufasa/Setup_env.sh vggt_omega     #          -> .venv-vggt_omega
+bash spectra/scripts/2RunOnMufasa/Setup_env.sh dust3r         #          -> .venv (as mast3r) + DUSt3R weights
+bash spectra/scripts/2RunOnMufasa/Setup_env.sh pow3r          #          -> .venv (as mast3r) + Pow3R checkpoint
+bash spectra/scripts/2RunOnMufasa/Setup_env.sh colmap         #          -> .venv-colmap
 ```
 
 Once per model you use (and again after a change of `pyproject.toml`).
@@ -447,7 +447,7 @@ weights (§1.6; `VGGT_VARIANTS="512 416"` for both). It ends with a smoke test
 of `torch`, CUDA visibility, `import spectra`, the model's packages and
 `cv2.aruco`. Jobs sent with `mufasa.enabled: true` run in the environment of
 `vision.backend` and refuse to start if it is missing; `run_spectra.sh` takes it
-from `BACKEND=<model> sbatch run_spectra.sh`.
+from `BACKEND=<model> sbatch spectra/scripts/2RunOnMufasa/run_spectra.sh`.
 
 
 ### 2.3 MASt3R weights
@@ -685,17 +685,42 @@ uv run spectra calibrate calibration acquire     # drag-mode views only
 uv run spectra calibrate calibration calibrate   # hand-eye on the saved views
 uv run spectra calibrate calibration             # = full: acquire + calibrate
 uv run spectra calibrate intrinsics              # OpenCV intrinsics
+uv run spectra calibrate hsi                     # hyperspectral camera intrinsics (no robot)
 uv run spectra calibrate validation validate     # metrics X / Y
 uv run spectra calibrate validation              # = full: acquire + validate
+uv run spectra calibrate probe                   # probe tip: pivot acquisition + solve
+uv run spectra calibrate probe calibrate         # solve again on the saved poses
 ```
 
 The older form with `--modality` still works
 (`uv run spectra calibrate --modality calibration acquire`).
 
+`hsi` calibrates the hyperspectral camera from still images in
+`DATA/HSI_calibration/{Chessboard,Aruco}/` (any image names). Each board set is
+calibrated on its own; the one with the lower RMS reprojection error is written
+to `DATA/HSI_calibration/output/intrinsics/intrinsics_opencv.json` (same format
+as the robot camera's, plus `board` and both `candidates`). Board geometry,
+folders and `calibrateCamera` flags: `calibration.hsi` in the config.
+
+`probe` calibrates the probe tip (TCP) by pivoting, with the probe as it is (flat
+tip, no fixture). `acquire`: drag mode; keep the flat face in a fixed conical
+seat (a countersink) and change the orientation, ENTER saves the flange pose,
+q/Esc closes. The window shows the number of poses, the excursion about the two
+horizontal axes (warning below `min_tilt_span_deg`) and the tilt of the current
+pose from the mean (warning above `max_tilt_deg`: the probe shoulder may touch
+the seat). Each acquisition is a new folder in `DATA/probe_calibration/input/`.
+`calibrate`: least-squares pivot with outlier rejection, then the face centre
+`p_face = p_pivot + r·tan(α)·a` (the pivot of a flat face of radius r in a cone of
+half-angle α is r·tan(α) behind it), with `a` the probe axis from `Probe.stl`.
+Result in `DATA/probe_calibration/output/tcp.json` (face centre, axis,
+`T_flange_tip`, residuals and the residual expected from the flat face, CAD
+difference, dispersion over sessions); Rerun uses it for the tip frame.
+Measure the face radius and set `calibration.probe.tip_radius_mm` first.
+
 | Flag / argument | Default | Meaning |
 | --- | --- | --- |
-| `MODALITY` (or `-m`, `--modality`) | — (everything) | `calibration` \| `validation` \| `intrinsics` |
-| `STEP` | `full` | `calibration`: `acquire` \| `calibrate` \| `full`; `validation`: `acquire` \| `validate` \| `full`; none for `intrinsics` |
+| `MODALITY` (or `-m`, `--modality`) | — (everything) | `calibration` \| `validation` \| `intrinsics` \| `hsi` \| `probe` |
+| `STEP` | `full` | `calibration`, `probe`: `acquire` \| `calibrate` \| `full`; `validation`: `acquire` \| `validate` \| `full`; none for `intrinsics` and `hsi` |
 | `-c`, `--config` PATH | `configs/default.yaml` | Unified YAML (needs a `calibration:` section) |
 
 The acquisition steps need `uv sync --extra acquisition` and the Fairino SDK
@@ -906,7 +931,7 @@ is covered in [§2](#2-mufasa-setup) — this section assumes that's already don
 
 ```bash
 mkdir -p logs
-sbatch run_spectra.sh
+sbatch spectra/scripts/2RunOnMufasa/run_spectra.sh
 ```
 
 `run_spectra.sh` requests:
@@ -1011,7 +1036,11 @@ RESULTS/
             │   ├── spectral_pointcloud_SB021_meta.npy        int64 [N,3,N,bands] — memmap shapes
             │   ├── spectral.rrd                              Rerun: band + PCA views (if rerun.enabled)
             │   ├── spectral.rbl                              Rerun layout (if rerun.save_rbl)
-            │   ├── SB021_registration_errors.xlsx            2D/3D errors + Timings sheet
+            │   ├── spectral_pointcloud_SB021_pnp.*           same cloud via PnP (registration.pnp)
+            │   ├── SB021_registration_errors.xlsx            2D/3D errors + Timings + PnP sheets
+            │   ├── SB021_pnp.json                            PnP pose, errors, PnP vs homography
+            │   ├── SB021_pnp_reprojection.png                detected vs PnP-projected ArUco corners
+            │   ├── SB021_pnp_view_angle.png                  viewing angle of each surface point
             │   ├── SB021_registration.png                    HSI + render overlay with ArUco
             │   ├── SB021_coverage.png                        HSI → mesh coverage map
             │   ├── SB021_render_pc_topview.png               orthographic top-view render
@@ -1298,9 +1327,19 @@ is the centre of the hole mouth. Each one is looked for in the photos of the vis
    registration does with an HSI pixel);
 4. median over the views, dropping those farther than `outlier_mm`.
 
-Error = measured - expected, per alignment: norm, along the outward normal
-(signed, + outside the STL) and in the surface plane; RMSE / median / max over
-the bersagli found. `fiducials.png` shows the photo crops (cyan + expected,
+Error e_i = measured - T q_CAD (output frame, mm), per alignment (the summary
+uses `validation.vision.primary`, default `icp`): norm, along the outward normal
+(signed, + outside the STL) and in the surface plane; RMSE / mean / std /
+median / max of the norm and mean ± std of |e_x|, |e_y|, |e_z| over the
+bersagli found.
+
+**Distances between bersagli** (`fiducials.distances`, no alignment involved):
+for every pair of bersagli found, the measured distance d̂_ij = |p_i − p_j|
+(`measured_output_frame_mm`) against the CAD one d_ij = |q_i − q_j|:
+number of pairs, mean / max of δ_ij = |d̂_ij − d_ij|, scale
+κ = Σ d̂·d / Σ d², scale error κ − 1 (%) and its variability leave-one-fiducial-out
+(κ without the pairs of each bersaglio). In `metrics.json`, the sheet
+"Distanze bersagli" of `metrics.xlsx` and `distances.*` in the summary. `fiducials.png` shows the photo crops (cyan + expected,
 green circle used, red circle dropped): check it on the first acquisitions.
 The photos are where vision ran (Mufasa): a validation run elsewhere skips this.
 
@@ -1349,16 +1388,56 @@ vision** (`aruco_markers_3d.json`), not the CAD.
   the JSON corner: norm, in plane (xy), depth (z);
 - **FRE:** the same with the homography fitted on all markers (what the
   registration stage reports);
-- **checks** against `thresholds` (protocol: < 2 px, TRE < 1.5 mm).
+- **checks:** mean 3D error < `thresholds.tre_mm` (1.5 mm), for the marker TRE
+  and for the bersagli against their RGB reference; the reprojection in px is
+  reported, not checked.
 
-The markers lie at z = 0: the error above the marker plane (parallax of the
-HSI camera) is not measured here.
+The 3D lookup (`validation.registration.lookup`, and `registration.lookup` for
+the registration stage itself: spectral point cloud and region mapping) is
+**bilinear** by default; the registration stage no longer picks the method
+with the lower marker error (both errors stay in its Excel report).
+
+**Bersagli — the error above the marker plane (parallax).** The markers lie at
+z = 0, where the homography is exact: they cannot see the parallax of the HSI
+camera (a point at height h lands h·tan θ away). The bersagli of the phantom
+(holes of the STL, at known heights) can (`validation.registration.targets`,
+`spectra/validation/targets.py`):
+
+- **primary reference (`targets.rgb`):** where the vision validation of the
+  same run measured each bersaglio in the RGB views
+  (`validation/vision/metrics.json`, `measured_output_frame_mm`). Error =
+  registered (homography on all markers + 3D lookup) − RGB reference: 3D, |xy|,
+  |z| (mean, std, max) and the regression |e_xy| = a + b·h (h = height of the
+  reference; a, b, r). Without the vision validation of that run the bersagli
+  are **not validated** (clear error, check failed): no fallback on the CAD.
+  Run `spectra validate -m vision` first;
+- **secondary reference (CAD):** the hole mouths moved to the output frame by
+  Kabsch of the CAD marker corners (table) on the reconstructed ones — same
+  reference as the TRE; only holes facing up within `max_axis_tilt_deg`; the
+  blocks below (errors, parallax, camera model, height fit, corrected, PnP) use it;
+- **found in the HSI image** around the predicted pixel (pass 1: plane
+  homography; pass 2: with the fitted camera), search radius capped at 45% of
+  the distance, in the image, to the nearest other bersaglio;
+- **errors** with the homography fitted on all markers (bersagli are not in the
+  fit): registered (H + 3D lookup) − truth, 3D / xy / z, and the pure
+  **parallax** |H(uv) on z = 0 − truth| in xy;
+- **camera model:** the lines H(uv) → truth all go through the HSI camera:
+  their intersection (perspective, ≥ 4 bersagli) or one direction
+  (orthographic, xy shift = s·h); plus the error-vs-height fit
+  (slope = tan of the view angle, intercept = homography / detection floor);
+- **corrected (leave-one-out):** the camera ray, fitted on the *other*
+  bersagli, cast on `surface_mesh.ply` instead of the vertical lookup;
 
 ```
 RESULTS/<dd-mm-yyyy>/<sample>/<model>/validation/registration/
-├── metrics.json      TRE / FRE summaries, per marker, per corner, checks
-└── overlay.png       detected corners (green) vs hold-out predictions (red)
+├── metrics.json      TRE / FRE summaries, per marker, per corner, bersagli (targets), checks
+└── overlay.png       detected corners (green) vs hold-out predictions (red);
+                      bersagli: predicted pixel (cyan x), spot found (yellow o)
 RESULTS/_validation/registration_summary.xlsx (+ .json)
+    TRE (3D, xy, |z|: mean / std / max), bersagli vs RGB (same + a, b, r), CAD blocks, checks
+RESULTS/_validation/paper_tables.xlsx (+ .json)   `spectra validate summary` (both modalities)
+    one row per phantom (run of --date, else the newest; model vision.backend) + mean / std:
+    reconstruction (RMSE, |X| |Y| |Z|, max, δ mean, κ − 1), bersagli vs RGB, marker TRE
 ```
 
 `validation/registration/` also gets a copy of the registration stage's Excel

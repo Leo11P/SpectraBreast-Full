@@ -107,7 +107,7 @@ class SpectraTUI(App):
                 yield Static("", id="p-compute", classes="pill off")
                 yield Static("", id="barfill")
                 yield Button("⇅ NetSet", id="netset", compact=True,
-                             tooltip="network setup: runs scripts/net_up (.sh / .ps1) with "
+                             tooltip="network setup: runs spectra/scripts/net_up (.sh / .ps1) with "
                                      "administrator rights — puts this PC on the robot and "
                                      "camera subnets")
                 yield Button("■ STOP ROBOT", id="rstop", variant="error", compact=True,
@@ -748,7 +748,7 @@ class SpectraTUI(App):
         TUI has no terminal for a sudo prompt. See spectra/oscompat.py."""
         from ..oscompat import WINDOWS, net_up_command
         argv, how = net_up_command(REPO)
-        name = r"scripts\net_up.ps1" if WINDOWS else "scripts/net_up.sh"
+        name = r"spectra\scripts\net_up.ps1" if WINDOWS else "spectra/scripts/net_up.sh"
         self.log_line(f"⇅ NetSet: running {name} ({how})…", ACC, "tui")
         try:
             proc = await asyncio.create_subprocess_exec(

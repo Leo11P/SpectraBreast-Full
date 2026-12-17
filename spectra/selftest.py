@@ -237,7 +237,7 @@ def t_urdf(ctx):
     acq = REPO / "spectra" / "acquisition"
     urdf = acq / "fairino_description" / "urdf" / "fairino5_v6.urdf"
     if not urdf.exists():
-        raise AssertionError("URDF missing: scripts/get_fairino_urdf.sh")
+        raise AssertionError("URDF missing: spectra/scripts/get_fairino_urdf.sh")
     import re
     text = urdf.read_text(encoding="utf-8")
     meshes = re.findall(r'filename="package://([^"]+)"', text)
@@ -247,12 +247,12 @@ def t_urdf(ctx):
     painted = urdf.with_name("fairino5_v6_painted.urdf")
     if not painted.exists():
         return (f"{len(meshes)} meshes OK (no painted URDF: plain grey 3D view; "
-                "uv run python scripts/paint_fr5_urdf.py)"), {"meshes": len(meshes)}
+                "uv run python spectra/scripts/paint_fr5_urdf.py)"), {"meshes": len(meshes)}
     pm = re.findall(r'filename="package://([^"]+)"', painted.read_text(encoding="utf-8"))
     missing = [m for m in pm if not (acq / m).exists()]
     if missing:
         raise AssertionError(f"painted URDF: {len(missing)} meshes missing, e.g. {missing[0]} "
-                             "(uv run python scripts/paint_fr5_urdf.py)")
+                             "(uv run python spectra/scripts/paint_fr5_urdf.py)")
     return f"{len(meshes)} meshes OK, painted view {len(pm)} meshes", \
         {"meshes": len(meshes), "painted_meshes": len(pm)}
 

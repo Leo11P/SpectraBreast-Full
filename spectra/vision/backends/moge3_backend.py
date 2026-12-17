@@ -19,7 +19,7 @@ field of view. Multi-view use here:
    gives no relative pose).
 
 Environment: ``.venv-pi3`` + the ``moge`` package installed additively
-(bash Setup_extra_models.sh moge3).
+(bash spectra/scripts/2RunOnMufasa/Setup_extra_models.sh moge3).
 """
 
 from __future__ import annotations

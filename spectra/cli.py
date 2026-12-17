@@ -792,8 +792,8 @@ def _calibrate_words(what: Optional[str], step: Optional[str],
     else:
         bad_modality(what, step)
     if step is not None:
-        if mod == "intrinsics":
-            _fail("`intrinsics` has no steps.", f"{cmd} intrinsics")
+        if not STEPS[mod]:
+            _fail(f"`{mod}` has no steps.", f"{cmd} {mod}")
         if step not in STEPS[mod]:
             meant = _suggest(step, STEPS[mod])
             _fail(f"`{step}` is not a step of {mod} ({' | '.join(STEPS[mod])}).",
@@ -802,15 +802,17 @@ def _calibrate_words(what: Optional[str], step: Optional[str],
 
 
 @app.command("calibrate", rich_help_panel=_MAIN,
-             short_help="Camera calibration: calibration | validation | intrinsics, then STEP.")
+             short_help="Calibration: calibration | validation | intrinsics | hsi | probe, then STEP.")
 def calibrate_cmd(
     what: Optional[str] = typer.Argument(
         None, metavar="[MODALITY]", show_default=False,
-        help="calibration | validation | intrinsics. Omitted: the whole procedure."),
+        help="calibration | validation | intrinsics | hsi (hyperspectral camera "
+             "intrinsics from DATA/HSI_calibration) | probe (probe tip by pivoting in a "
+             "conical seat, DATA/probe_calibration). Omitted: the whole robot camera procedure."),
     step: Optional[str] = typer.Argument(
         None, metavar="[STEP]", show_default=False,
-        help="calibration: acquire | calibrate | full; validation: acquire | validate | full "
-             "(default full); intrinsics: none."),
+        help="calibration, probe: acquire | calibrate | full; validation: acquire | validate | full "
+             "(default full); intrinsics, hsi: none."),
     modality: Optional[str] = typer.Option(
         None, "--modality", "-m",
         help="Same as MODALITY (then the first word is the STEP)."),
@@ -822,7 +824,10 @@ def calibrate_cmd(
     acquisition → intrinsics → hand-eye → validation acquisition → validation,
     for the camera of acquisition.camera.type. Data in DATA/camera_calibration/
     (RealSense) or DATA/camera_calibration_<type>/ (other cameras).
-    Examples: `spectra calibrate calibration acquire`, `spectra calibrate validation`."""
+    `spectra calibrate probe`: probe tip (TCP) from flange poses pivoting the flat
+    face in a conical seat, result in DATA/probe_calibration/output/tcp.json.
+    Examples: `spectra calibrate calibration acquire`, `spectra calibrate validation`,
+    `spectra calibrate probe calibrate`."""
     from . import calibration
     from .calibration import common
 
@@ -834,9 +839,16 @@ def calibrate_cmd(
     cfg = load_unified_config(config)
     if cfg.calibration is None:
         _fail(f"{config} has no `calibration:` section.")
+    if any(m == "probe" for m, _ in steps):     # probe axis from the CAD mesh
+        need = _missing(("trimesh",))
+        if need:
+            print(f"[red]The probe calibration needs {need}.[/red] Install "
+                  "`uv sync --extra acquisition`.")
+            raise typer.Exit(code=1)
     if any(s == "acquire" for _, s in steps):
         sdk = Path(__file__).resolve().parent / "acquisition" / "fairino" / "Robot.py"
-        need = _missing((_camera_sdk(cfg.acquisition)[1],))
+        camera = any(m != "probe" for m, s in steps if s == "acquire")
+        need = _missing((_camera_sdk(cfg.acquisition)[1],)) if camera else []
         need += [] if sdk.is_file() else [str(sdk)]
         if need:
             print(f"[red]The calibration acquisition needs {need}.[/red] Install "

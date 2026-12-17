@@ -20,7 +20,7 @@ which ~/.bashrc may also export in PYTHONPATH) and every already-imported
 ``dust3r`` / ``croco`` / ``models`` module is dropped. One model per process,
 never together with mast3r / dust3r / pow3r (one `spectra full` = one back-end).
 Environment: ``.venv`` (MASt3R's), extra packages installed additively by
-``bash Setup_extra_models.sh must3r|cut3r|fast3r``.
+``bash spectra/scripts/2RunOnMufasa/Setup_extra_models.sh must3r|cut3r|fast3r``.
 
 - MUSt3R (Cabon et al., CVPR 2025; NAVER, non-commercial): memory-based
   multi-view network; all views go into memory (retrieval not used: no faiss),
@@ -61,7 +61,7 @@ def _isolate(repo_paths: list[Path]) -> None:
     sys.path[:] = [p for p in sys.path if not any(f"/{b}" in p.replace("\\", "/") for b in bad)]
     for p in reversed(repo_paths):
         if not p.is_dir():
-            raise RuntimeError(f"{p} not found: bash Setup_extra_models.sh")
+            raise RuntimeError(f"{p} not found: bash spectra/scripts/2RunOnMufasa/Setup_extra_models.sh")
         sys.path.insert(0, str(p))
     for name in list(sys.modules):
         if name.split(".")[0] in ("dust3r", "croco", "models", "src"):

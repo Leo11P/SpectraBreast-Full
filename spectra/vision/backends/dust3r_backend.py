@@ -51,7 +51,7 @@ def _import_dust3r():
     root = code_dir()
     if not (root / "dust3r").is_dir():
         raise RuntimeError(f"DUSt3R code not found in {root}: clone MASt3R with --recursive "
-                           "(README §1.2), then bash Setup_env.sh dust3r.")
+                           "(README §1.2), then bash spectra/scripts/2RunOnMufasa/Setup_env.sh dust3r.")
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
     from dust3r.inference import inference
