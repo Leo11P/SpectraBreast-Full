@@ -164,7 +164,8 @@ def t_config(ctx):
     from .config import load_unified_config
     from .orchestrator import run_model
     cfg = load_unified_config(CFG)
-    where = "Mufasa" if (cfg.mufasa is not None and cfg.mufasa.enabled) else "this PC"
+    where = ("simba" if (cfg.simba is not None and cfg.simba.enabled) else
+             "Mufasa" if (cfg.mufasa is not None and cfg.mufasa.enabled) else "this PC")
     return f"sample {cfg.sample_name}, model {run_model(cfg)}, stages {'→'.join(cfg.stages)}, " \
            f"compute on {where}", {"stages": list(cfg.stages)}
 
@@ -327,7 +328,7 @@ def t_mufasa(ctx):
     """Only when mufasa.enabled: the key file exists here and port 22 answers (VPN / LAN)."""
     mu = ctx.raw.get("mufasa") or {}
     if not mu.get("enabled"):
-        raise Skip("mufasa.enabled is false: vision runs on this PC")
+        raise Skip("mufasa.enabled is false (deprecated, replaced by simba)")
     key = mu.get("ssh_key_path")
     problems = []
     if key and not Path(os.path.expanduser(str(key))).exists():
@@ -918,6 +919,31 @@ def t_viz_live(ctx):
     return msg, m
 
 
+@test("simba", "offline", "simba: GPU workstation reachable (LAN / mDNS / tailscale)",
+      needs=("network",))
+def t_simba(ctx):
+    """The route the jobs will use (spectra/simba.py) and the SSH login."""
+    sb = ctx.raw.get("simba") or {}
+    if not sb:
+        raise Skip("no simba: section in the config")
+    from . import simba
+    t0 = time.time()
+    r = simba.probe(sb)
+    if not r.host:
+        if not sb.get("enabled"):
+            raise Skip(f"simba.enabled is false and simba does not answer ({r.msg})")
+        raise AssertionError(r.msg)
+    rtt = (time.time() - t0) * 1000
+    login = subprocess.run(simba.ssh_target(sb, r) + ["nvidia-smi --query-gpu=name,memory.total "
+                                                      "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20)
+    if login.returncode != 0:
+        raise AssertionError(f"{r.host} answers but ssh login fails: "
+                             f"{(login.stderr or login.stdout).strip()[:200]}")
+    return (f"{r.via} {r.host} ({rtt:.0f} ms) · {login.stdout.strip().splitlines()[-1]}",
+            {"via": r.via, "host": r.host, "rtt_ms": round(rtt, 1)})
+
+
 # ================================================================ pipelines
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -925,12 +951,17 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 def _mufasa_blocker(ctx, stage: str) -> str:
     """Why a dry run of a Mufasa stage cannot work here ('' = it can). A Mufasa
     dry run logs in over SSH to compare files, so it needs the key + the host."""
+    sb = ctx.raw.get("simba") or {}
     mu = ctx.raw.get("mufasa") or {}
-    if not mu.get("enabled"):
+    if not (mu.get("enabled") or sb.get("enabled")):
         return ""
     if stage == "full" and not {"vision", "registration", "validation"} & set(
             ctx.raw.get("stages") or []):
         return ""
+    if sb.get("enabled"):
+        from . import simba
+        r = simba.probe(sb)
+        return "" if r.host else f"runs on simba but {r.msg}"
     key = mu.get("ssh_key_path")
     if key and not Path(os.path.expanduser(str(key))).exists():
         return f"runs on Mufasa but ssh_key_path {key} is not on this PC"
@@ -948,7 +979,7 @@ def _spectra(args, timeout=240, ctx=None):
         why = _mufasa_blocker(ctx, args[0])
         if why:
             # still check the local plan; the Mufasa part is reported as untested
-            args = [*args, "--set", "mufasa.enabled=false"]
+            args = [*args, "--set", "mufasa.enabled=false", "--set", "simba.enabled=false"]
             note = f" (local plan only: {why})"
     t0 = time.time()
     r = subprocess.run([sys.executable, "-m", "spectra", *args], cwd=str(REPO),
@@ -962,6 +993,9 @@ def _spectra(args, timeout=240, ctx=None):
         missing = [l.split("MISSING", 1)[1].strip(" —-") for l in lines if "MISSING" in l and "│" not in l and "{" not in l]
         if missing:
             raise Skip("inputs not there yet: " + "; ".join(missing)[:300])
+        gone = [l for l in lines if "neither on this PC nor on" in l]
+        if gone:
+            raise Skip("inputs not there yet: " + gone[-1].replace("[remote] ", "")[:300])
         errs = [l for l in lines if re.match(r"^\w*(Error|Exit)\b|^\w+Error:", l)]
         raise AssertionError(f"exit {r.returncode}: {(errs[-1] if errs else tail)[:300]}")
     return f"ok in {time.time() - t0:.0f}s{note}", {"s": round(time.time() - t0, 1),

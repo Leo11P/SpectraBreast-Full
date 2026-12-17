@@ -578,7 +578,10 @@ uv run python -m spectra ...
 uv run python -m spectra.cli ...
 ```
 
-**Where it runs** is set once in the YAML, by `mufasa.enabled`:
+**Where it runs** is set once in the YAML. Default: **`simba.enabled: true`**,
+the GPU workstation on the robot-cell switch (see [simba](#simba-gpu-workstation)
+below), which runs exactly what the Mufasa column says, without SLURM.
+`mufasa.enabled` (Mufasa, SLURM) is **deprecated**; never both at once.
 
 | Command | `mufasa.enabled: true` | `mufasa.enabled: false` |
 | --- | --- | --- |
@@ -594,6 +597,28 @@ a job that runs it on a GPU node, wait, download the selected results here (see
 [`remote.py`](#remotepy-mufasa-hand-off)). Every job is launched from this PC
 with this PC's config.
 Inside a SLURM job `mufasa.enabled` is ignored and everything runs on the node.
+
+### simba (GPU workstation)
+
+`simba` (RTX 2060 SUPER 8 GB, Ubuntu) sits on the same switch as the robot and
+the camera, at **192.168.50.1** (this PC: alias 192.168.50.2, added by
+`spectra/scripts/net_up.sh` / NetSet). Fallbacks, in order: `simba.local` (mDNS, also over
+IPv6 link-local, no IPv4 setup needed), then `simba.tailscale_host` once set.
+`python -m spectra.simba` prints the route in use; the TUI shows it in the top
+bar (SIMBA LAN / mDNS / tailscale).
+
+- **One-time, on simba:** `sudo bash spectra/scripts/simba_setup.sh` (hostname, a
+  persistent static profile on eno1, no sleep). Already done.
+- **No internet on simba:** before every job this PC's `spectra/` is mirrored
+  into `simba.repo_dir` (`~/SpectraBreast-run`, with `DATA/` and `RESULTS/`), and
+  the job runs with the model environments of `simba.env_dir`
+  (`~/Desktop/SpectraBreast-Full/.venv*`, `mast3r/`, `pow3r/`), offline weights
+  from `~/.cache/huggingface`. A new model environment must be built there with
+  `Setup_env.sh <model>` while simba has internet.
+- **Jobs:** a detached process started over SSH (`nohup setsid`), one at a time
+  (`flock` on `~/.cache/spectra_jobs/gpu.lock`); log in
+  `RESULTS/<date>/<sample>/<model>/_job/job-<id>.out` on simba. Stop one with
+  `python spectra/acquisition/remote.py --cancel <id>`.
 
 ### `spectra vision`
 

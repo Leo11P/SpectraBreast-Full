@@ -220,7 +220,8 @@ class SetupTab(Vertical):
             st.update(f"[{OK}]✔ in sync with configs/default.yaml[/]  "
                       f"[{MUTED}]{time.strftime('%H:%M:%S', time.localtime(self.mtime))}[/]")
         model = self._model_tag()
-        mu = "Mufasa" if self.cur.get("mufasa.enabled") else "this PC"
+        mu = ("simba" if self.cur.get("simba.enabled") else
+              "Mufasa" if self.cur.get("mufasa.enabled") else "this PC")
         self.query_one("#setup-summary", Static).update(
             f"sample [b]{self.cur.get('sample_name')}[/b] · model [b]{model}[/b] · vision on "
             f"[b]{mu}[/b] · full = [b]{' → '.join(self.cur.get('stages') or []) or '-'}[/b]   "

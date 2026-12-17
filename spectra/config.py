@@ -664,6 +664,37 @@ class MufasaConfig(BaseModel):
         return self
 
 
+class SimbaConfig(BaseModel):
+    """``simba:`` section: the GPU workstation on the robot-cell switch, the
+    successor of Mufasa. ``enabled: true`` → vision / registration / validation
+    run there (``spectra/acquisition/remote.py``, no SLURM: a detached job, one
+    at a time). The TUI shows how it is reached whenever the section exists:
+    ``hosts`` in order (cell LAN, then mDNS), then ``tailscale_host``. simba has
+    no internet: this PC's code is mirrored to ``repo_dir`` before each job and
+    run with the model environments of ``env_dir`` (built there by Setup_env.sh)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False                       # run vision / registration there
+    hosts: List[str] = Field(default_factory=lambda: ["192.168.50.1", "simba.local"])
+    tailscale_host: Optional[str] = None        # e.g. "simba" (MagicDNS), fallback
+    port: int = Field(default=22, ge=1, le=65535)
+    user: Optional[str] = "spectra"
+    ssh_key_path: Optional[str] = None          # None = ~/.ssh/id_* and the ssh agent
+    repo_dir: str = "/home/spectra/SpectraBreast-run"     # code (synced) + DATA/ RESULTS/
+    env_dir: str = "/home/spectra/Desktop/SpectraBreast-Full"  # .venv-* + mast3r/ pow3r/
+    sync_code: bool = True                      # mirror spectra/ before each job
+    hf_offline: bool = True                     # weights from ~/.cache/huggingface only
+    wait: bool = True
+    poll_s: int = Field(default=10, ge=1)
+    pull_results: bool = True
+    detach_pull: bool = True
+    pull_patterns: List[str] = Field(default_factory=lambda: [
+        "registration/*.xlsx", "registration/*.rrd", "registration/*.rbl",
+        "validation/vision/*", "validation/registration/*", "validation/timing/*",
+        "vision/rerun/*.rrd"])
+
+
 # =============================================================================
 # UnifiedConfig — top-level wrapper for `spectra full`.
 # =============================================================================
@@ -704,6 +735,8 @@ class UnifiedConfig(BaseModel):
     acquisition:  Optional[dict[str, Any]] = None
     #: Where vision / registration run (this PC or Mufasa). ``None`` = this PC.
     mufasa:       Optional[MufasaConfig] = None
+    #: GPU workstation on the cell switch (successor of Mufasa).
+    simba:        Optional[SimbaConfig] = None
     #: Hand-eye + intrinsics calibration of the robot camera (spectra calibrate).
     calibration:  Optional[CalibrationConfig] = None
     #: Validation against ground-truth phantoms (spectra validate, stage "validation").
@@ -730,6 +763,10 @@ class UnifiedConfig(BaseModel):
                              "registration / validation.")
         if "validation" in self.stages and self.validation is None:
             raise ValueError("stages contains 'validation' but the config has no `validation:` section.")
+        if (self.simba is not None and self.simba.enabled
+                and self.mufasa is not None and self.mufasa.enabled):
+            raise ValueError("simba.enabled and mufasa.enabled are both true: pick one "
+                             "(Mufasa is deprecated).")
         if isinstance(self.acquisition, dict) and "remote" in self.acquisition:
             raise ValueError(
                 "acquisition.remote has moved to the top-level `mufasa:` section "

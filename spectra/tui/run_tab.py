@@ -133,15 +133,23 @@ def _cal_camera(o):
 
 
 def _cal_robot(o):
-    return _cal_camera(o) or (o["what"] == "probe" and o["step"] in ("acquire", "full"))
+    return _cal_camera(o)
+
+
+def _probe_robot(o):
+    return o["step"] in ("acquire", "full")
+
+
+def _probe_confirm(o, c):
+    if not _probe_robot(o):
+        return ""
+    return ("Probe calibration puts the arm in DRAG mode (free to move by hand). Hold "
+            "the arm.\n\nKeep the flat face of the probe in the conical seat and change "
+            "the orientation; in the OpenCV window ENTER saves the pose, q / Esc ends "
+            "(then the tip is solved). Each run = one seat placement. Continue?")
 
 
 def _cal_confirm(o, c):
-    if o["what"] == "probe" and _cal_robot(o):
-        return ("Probe calibration puts the arm in DRAG mode (free to move by hand). Hold "
-                "the arm.\n\nKeep the flat face of the probe in the conical seat and change "
-                "the orientation; in the OpenCV window ENTER saves the pose, q / Esc ends. "
-                "Continue?")
     return ("Calibration puts the arm in DRAG mode (free to move by hand). Hold the arm."
             "\n\nAn OpenCV window opens with the chessboard preview (also mirrored in "
             "Rerun): click it, then ENTER saves a view, q / Esc ends. Continue?"
@@ -186,19 +194,24 @@ PIPELINES: list[Pipeline] = [
               Opt("all", "every sample", "switch", default=False),
               Opt("dry", "dry run", "switch", default=False)],
              _val_args, where="compute"),
-    Pipeline("calibrate", "Calibration", "intrinsics + hand-eye (arm moved by hand) · HSI camera intrinsics · probe tip",
+    Pipeline("calibrate", "Calibration", "intrinsics + hand-eye (arm moved by hand) · HSI camera intrinsics",
              [Opt("what", "part", "select", (("whole procedure", "all"),
                                              ("hand-eye calibration", "calibration"),
                                              ("validation of the hand-eye", "validation"),
                                              ("intrinsics only", "intrinsics"),
                                              ("HSI camera intrinsics (photos, no robot)",
-                                              "hsi"),
-                                             ("probe tip (pivot in a conical seat)",
-                                              "probe")), "all"),
+                                              "hsi")), "all"),
               Opt("step", "step", "select", (("full", "full"), ("acquire views", "acquire"),
                                              ("solve", "calibrate"), ("validate", "validate")),
                   "full")],
              _cal_args, camera=_cal_camera, robot=_cal_robot, confirm=_cal_confirm),
+    Pipeline("probe", "Probe tip calibration", "pivot the flat face in a conical seat (arm by hand) → TCP",
+             [Opt("step", "step", "select", (("full — acquire poses + solve", "full"),
+                                             ("acquire poses (one seat placement)", "acquire"),
+                                             ("solve only (every session)", "calibrate")),
+                  "full", help="output: DATA/probe_calibration/output/tcp.json")],
+             lambda o, ctx: ["calibrate", "probe", o["step"]],
+             robot=_probe_robot, confirm=_probe_confirm),
     Pipeline("space", "Quick look · Hugging Face", "VGGT-Omega on the public Space",
              [], lambda o, ctx: ["space", "--yes", *(["--sample", ctx["sample"]]
                                                     if ctx.get("sample") else [])],
@@ -441,7 +454,7 @@ class RunTab(Horizontal):
         if f.path == "vision.backend":
             self.build_params()                 # its variant / advanced rows change
         if f.path in ("sample_name", "vision.backend", "results_date", "mufasa.enabled",
-                      "stages") or f.path.startswith("vision.") and f.path.count(".") == 2:
+                      "simba.enabled", "stages") or f.path.startswith("vision.") and f.path.count(".") == 2:
             self.refresh_list()
         self.refresh_param_state()
         self.update_cmdline()

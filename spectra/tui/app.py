@@ -88,7 +88,7 @@ class SpectraTUI(App):
         self.overrides: dict[str, object] = {}
         self._saved_vals: tuple | None = None
         self.ping = {"robot": ("off", "…", ""), "camera": ("off", "…", ""),
-                     "mufasa": ("off", "", 0.0)}
+                     "mufasa": ("off", "", 0.0), "simba": ("off", "", 0.0, "", "")}
         self._starting = False
         self._cmd_owns_robot = False
         self._stale: set[str] = set()
@@ -105,6 +105,7 @@ class SpectraTUI(App):
                 yield Static("", id="p-camera", classes="pill off")
                 yield Static("", id="p-viewer", classes="pill off")
                 yield Static("", id="p-compute", classes="pill off")
+                yield Static("", id="p-simba", classes="pill off")
                 yield Static("", id="barfill")
                 yield Button("⇅ NetSet", id="netset", compact=True,
                              tooltip="network setup: runs spectra/scripts/net_up (.sh / .ps1) with "
@@ -311,6 +312,18 @@ class SpectraTUI(App):
                 and time.time() - self.ping["mufasa"][2] > 30):
             self.ping["mufasa"] = (self.ping["mufasa"][0], self.ping["mufasa"][1], time.time())
             self.run_worker(self._probe_mufasa(mu), group="mufasa")
+        sb = self.raw.get("simba") or {}
+        if (sb and sb.get("enabled", True) and self.start_agents
+                and time.time() - self.ping["simba"][2] > 10):
+            p = self.ping["simba"]
+            self.ping["simba"] = (p[0], p[1], time.time(), p[3], p[4])
+            self.run_worker(self._probe_simba(sb), group="simba")
+        self._render_pills()
+
+    async def _probe_simba(self, sb: dict) -> None:
+        from .. import simba
+        r = await asyncio.to_thread(simba.probe, sb)
+        self.ping["simba"] = (r.level, r.msg, time.time(), r.via, r.host)
         self._render_pills()
 
     async def _probe_mufasa(self, mu: dict) -> None:
@@ -399,7 +412,10 @@ class SpectraTUI(App):
             self._pill("#p-viewer", "off", f"{theme.dot('off')} RERUN off", "v starts it")
         # ---- compute
         mu = self.raw.get("mufasa") or {}
-        if mu.get("enabled"):
+        if (self.raw.get("simba") or {}).get("enabled"):
+            self._pill("#p-compute", "ok", "⚙ compute: simba",
+                       "vision/registration run on simba (simba.enabled: true)")
+        elif mu.get("enabled"):
             ml, mm, _ = self.ping["mufasa"]
             short = {"ok": "", "warn": "ssh key?", "err": "unreachable"}.get(ml, "…")
             self._pill("#p-compute", ml, f"{theme.dot(ml)} MUFASA {short}".rstrip(),
@@ -407,7 +423,20 @@ class SpectraTUI(App):
                        f"Mufasa {mu.get('host')}: {mm or 'checking…'}")
         else:
             self._pill("#p-compute", "off", f"{theme.dot('off')} compute: this PC",
-                       "vision/registration run on this PC (mufasa.enabled: false)")
+                       "vision/registration run on this PC (simba / mufasa.enabled: false)")
+        # ---- simba (GPU workstation)
+        sb = self.raw.get("simba")
+        show = bool(sb) and sb.get("enabled", True)
+        try:
+            self.query_one("#p-simba", Static).display = show
+        except Exception:
+            return
+        if show:
+            sl, sm, _, via, host = self.ping["simba"]
+            short = {"lan": "LAN", "mdns": "mDNS", "dns": "DNS", "tailscale": "tailscale"}.get(
+                via, "unreachable" if sl == "err" else "…")
+            self._pill("#p-simba", sl, f"{theme.dot(sl)} SIMBA {short}",
+                       f"GPU workstation: {sm or 'checking…'} · ssh simba")
 
     def _tick(self) -> None:
         bar = self.query_one("#barfill", Static)   # the running command, in the top bar
@@ -425,6 +454,8 @@ class SpectraTUI(App):
 
     # ============================================== config / readiness
     def compute_where(self) -> str:
+        if (self.raw.get("simba") or {}).get("enabled"):
+            return "simba"
         return "Mufasa" if (self.raw.get("mufasa") or {}).get("enabled") else "this PC"
 
     # ------------------------------------------------ run overrides
@@ -500,7 +531,11 @@ class SpectraTUI(App):
         return {"sample": str(raw.get("sample_name") or ""),
                 "views": sum(int(l.get("n_poses", 0)) for l in acq.get("layers") or []),
                 "vel": (acq.get("robot") or {}).get("vel"),
-                "mufasa": bool((raw.get("mufasa") or {}).get("enabled")),
+                # remote compute (simba or Mufasa): no live viewer streaming, etc.
+                "mufasa": bool((raw.get("mufasa") or {}).get("enabled")
+                               or (raw.get("simba") or {}).get("enabled")),
+                "target": ("simba" if (raw.get("simba") or {}).get("enabled") else
+                           "Mufasa" if (raw.get("mufasa") or {}).get("enabled") else None),
                 "vision_rerun": bool(((raw.get("vision") or {}).get("rerun") or {}).get("enabled")),
                 "stages": list(raw.get("stages") or []), "model": model,
                 "date": raw.get("results_date")}
@@ -532,7 +567,10 @@ class SpectraTUI(App):
         if pid in ("vision", "space", "full") and not (pid == "full" and "acquisition" in ctx["stages"]):
             out.append(chip("ok" if n_img >= 2 else "err", f"{n_img} images"))
         if pid in ("vision", "registration", "validate", "full"):
-            if ctx["mufasa"]:
+            if ctx.get("target") == "simba":
+                sl = self.ping["simba"][0]
+                out.append(chip(sl if sl != "off" else "warn", "simba"))
+            elif ctx["mufasa"]:
                 ml = self.ping["mufasa"][0]
                 out.append(chip(ml if ml != "off" else "warn", "Mufasa"))
             else:
@@ -542,6 +580,26 @@ class SpectraTUI(App):
             out.append(chip("ok" if d else "err", f"vision {d}" if d else "no vision result"))
         if pid == "space":
             out.append(chip("warn", "uploads data"))
+        if pid == "probe":
+            out += self._probe_readiness(rl, data)
+        return out
+
+    def _probe_readiness(self, rl: str, data: Path) -> list[str]:
+        from .run_tab import chip
+        cal = self.raw.get("calibration") or {}
+        pr = cal.get("probe") or {}
+        ee = (self.raw.get("acquisition") or {}).get("end_effector") or {}
+        r = pr.get("tip_radius_mm")
+        pdir = data / "probe_calibration"
+        sessions = [d for d in (pdir / "input").glob("*") if d.is_dir() and any(d.glob("posa*.txt"))]
+        out = [chip(rl, "robot"),
+               chip("ok" if r else "err", f"tip r {r:g} mm" if r else "tip radius not set"),
+               chip("ok" if sessions else "warn", f"{len(sessions)} sessions" if sessions
+                    else "no poses yet")]
+        if "probe" not in str(ee.get("mount", "")):
+            out.append(chip("warn", f"mount {ee.get('mount', '?')}: no probe"))
+        if (pdir / "output" / "tcp.json").exists():
+            out.append(chip("ok", "tcp.json"))
         return out
 
     def _calibrated(self) -> bool:
@@ -669,7 +727,7 @@ class SpectraTUI(App):
             self.notify(f"Sending {ev.get('n', '?')} images ({ev.get('mb', '?')} MB) to Hugging "
                         "Face…", title="☁ data leaves this PC", severity="warning")
         elif k == "mufasa" and ev.get("sub") in ("running", "completed", "failed"):
-            self.notify(ev.get("text", ""), title="Mufasa")
+            self.notify(ev.get("text", ""), title=self.compute_where())
 
     def _on_cmd_json(self, d: dict) -> None:
         self.log_line(d.get("msg", str(d)), OK if d.get("ok") else ERR, "cmd")
@@ -948,7 +1006,7 @@ class SpectraTUI(App):
         found = results.find_rrds(res, ctx["sample"])
         if not found:
             self.notify(f"No saved Rerun recording (.rrd) for {ctx['sample']} yet "
-                        "(vision.rerun.enabled, or download them from Mufasa).", severity="warning")
+                        "(vision.rerun.enabled, or download them from simba).", severity="warning")
             return
 
         async def go():

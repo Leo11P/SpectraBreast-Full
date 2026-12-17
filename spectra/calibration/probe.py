@@ -350,8 +350,14 @@ def acquire(cfg):
     save_dir = os.path.join(in_dir, time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(save_dir, exist_ok=True)
 
-    robot = Robot.RPC(A["robot_ip"])
-    Robot.RPC.is_connect = True
+    # the shared connection (spectra/robot_link.py): the controller streams the
+    # state to ONE client, so a plain Robot.RPC reads all-zero poses while the TUI
+    # (robot agent / live viewer) holds it
+    from .. import robot_link
+    try:
+        robot = robot_link.connect(A["robot_ip"], robot_module=Robot)
+    except robot_link.NoRobotState as e:
+        raise SystemExit(f"[probe] no robot state from {A['robot_ip']}: {e}") from None
     time.sleep(0.5)
     robot.RobotEnable(1)
     robot.DragTeachSwitch(1)
