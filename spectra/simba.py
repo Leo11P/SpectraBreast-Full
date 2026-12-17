@@ -7,8 +7,8 @@ that answers SSH wins:
    via mDNS, which also works over IPv6 link-local with no laptop IPv4 set up)
 2. ``tailscale_host`` (fallback, once the tailnet is up)
 
-The workstation side is ``scripts/simba_setup.sh``; the laptop side is
-``scripts/net_up.sh`` (alias 192.168.50.2) and ``Host simba`` in ~/.ssh/config.
+The workstation side is ``spectra/scripts/simba_setup.sh``; the laptop side is
+``spectra/scripts/net_up.sh`` (alias 192.168.50.2) and ``Host simba`` in ~/.ssh/config.
 """
 from __future__ import annotations
 

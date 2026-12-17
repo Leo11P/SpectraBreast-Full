@@ -6,7 +6,6 @@
 *.pt
 *.npz
 *.ply
-*.ckpt
 *.egg-info
 __pycache__
 
@@ -28,7 +27,6 @@ pow3r/
 .venv-*/
 
 # data (input / output): DATA/* above (keeps the GC1020C calibration)
-RESULTS/
 input_data/
 *.hdr
 *.raw
@@ -49,9 +47,16 @@ checkpoints/
 *.dae
 *.pyd
 
+# keep these DATA folders (must stay after *.stl / *.STL / *.xlsx)
+!DATA/STLcomponenti/
+!DATA/STLcomponenti/**
+!DATA/Validation/
+!DATA/Validation/**
+DATA/Validation/Old/
+
 # per-PC / generated
 .DS_Store
 configs/.backup/
-scripts/net.local.env
+spectra/scripts/net.local.env
 /calibration/
 spectra/acquisition/fairino_description/meshes/fairino5_v6_painted/

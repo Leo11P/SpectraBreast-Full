@@ -34,6 +34,7 @@ from .pipeline import load_mesh
 #: of the run (spectra/timing.py via the orchestrator).
 LAST_TIMINGS: list[dict] = []
 from .pipeline_roi import run_full_pipeline_roi
+from .pnp import pnp_settings, summary_columns
 from .runner import read_vision_timings
 
 _3D_ERROR_KEYS = [
@@ -212,6 +213,8 @@ def _run_single_pair(
         sample_name              = sample_name,
         precomputed_render       = precomputed_render,
         precomputed_render_reg   = precomputed_render_reg,
+        pnp_cfg                  = pnp_settings(cfg),
+        lookup_method            = cfg.lookup,
     )
 
     # Extract metrics
@@ -258,6 +261,7 @@ def _run_single_pair(
         "roi_inliers":   roi_info["n_inliers"]            if roi_info else 0,
         "roi_matches":   roi_info["n_good_matches"]       if roi_info else 0,
         "roi_reproj_px": roi_info["reproj_error_mean_px"] if roi_info else float("nan"),
+        **summary_columns(result),
         "render_total_s": round(float(render_total_s), 4)
                           if not np.isnan(render_total_s) else float("nan"),
         "pipeline_s":     round(time.time() - t0, 4),
@@ -347,6 +351,10 @@ def _write_summary_xlsx(rows: list[dict], output_path: str, sample_name: str,
         ("roi_inliers",               "ROI inliers"),
         ("roi_matches",               "ROI matches"),
         ("roi_reproj_px",             "ROI reproj (px)"),
+        ("PnP_2D_mean_px",            "PnP 2D\nmean (px)"),
+        ("PnP_3D_mean_mm",            "PnP 3D\nmean (mm)"),
+        ("PnP_3D_median_mm",          "PnP 3D\nmedian (mm)"),
+        ("PnP_lower_3D",              "Lower 3D\n(PnP vs H)"),
         ("status",                    "Status"),
     ]
 

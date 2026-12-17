@@ -5,7 +5,7 @@ SIFT, matching, mapping or triangulation on the robot poses, the calibrated K
 fixed with ``conditioning: k``), then the dense step is an external program:
 
 - ``acmm`` / ``acmmp``: ACMM (Xu & Tao, CVPR 2019) / ACMMP (Xu et al., TPAMI
-  2022), MIT, CUDA programs built by ``bash Setup_mvs.sh``. Multi-scale
+  2022), MIT, CUDA programs built by ``bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh``. Multi-scale
   geometric consistency (+ planar priors in ACMMP) aimed at weakly textured
   surfaces. Input = the MVSNet layout written here (``images/%08d.jpg``,
   ``cams/%08d_cam.txt``, ``pair.txt``); output = ``<method>/2333_%08d/
@@ -252,7 +252,7 @@ def _run_acm(cfg, inputs: BackendInputs, method: str) -> RawReconstruction:
     ecfg = getattr(cfg, method)
     exe = _resolve(ecfg.executable)
     if not exe.is_file():
-        raise RuntimeError(f"{method}: executable {exe} not found: build it with bash Setup_mvs.sh {method}")
+        raise RuntimeError(f"{method}: executable {exe} not found: build it with bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh {method}")
     sp = sparse_and_undistort(ecfg, inputs, method)
     mvs_dir, names, ws = sp["mvs_dir"], sp["names"], sp["ws"]
     dense = ws / "acm"
@@ -290,7 +290,7 @@ def _openmvs_bin(ocfg, tool: str) -> Path:
     for cand in (base / tool, base / "OpenMVS" / tool):
         if cand.is_file():
             return cand
-    raise RuntimeError(f"openmvs: {tool} not found in {base} (bash Setup_mvs.sh openmvs)")
+    raise RuntimeError(f"openmvs: {tool} not found in {base} (bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh openmvs)")
 
 
 def run_openmvs(cfg, inputs: BackendInputs) -> RawReconstruction:

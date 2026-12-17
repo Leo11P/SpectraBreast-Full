@@ -48,7 +48,7 @@ def run_mapanything(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReco
         from mapanything.models import MapAnything
         from mapanything.utils.image import find_closest_aspect_ratio, preprocess_inputs
     except ModuleNotFoundError as exc:
-        raise RuntimeError(f"MapAnything is not installed ({exc}): bash Setup_env.sh mapanything "
+        raise RuntimeError(f"MapAnything is not installed ({exc}): bash spectra/scripts/2RunOnMufasa/Setup_env.sh mapanything "
                            "(or uv sync --extra processing --extra mapanything in .venv-mapanything).") from exc
     num_views = len(inputs.image_paths)
     if num_views < 2:

@@ -71,7 +71,7 @@ def run_da3(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstructi
     try:
         from depth_anything_3.api import DepthAnything3
     except ModuleNotFoundError as exc:
-        raise RuntimeError(f"Depth Anything 3 is not installed ({exc}): bash Setup_env.sh da3 "
+        raise RuntimeError(f"Depth Anything 3 is not installed ({exc}): bash spectra/scripts/2RunOnMufasa/Setup_env.sh da3 "
                            "(or uv sync --extra processing --extra da3 in .venv-da3).") from exc
     num_views = len(inputs.image_paths)
     if num_views < 2:

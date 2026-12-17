@@ -39,7 +39,7 @@ acquisition = [
     "pygobject>=3.50,<3.52 ; sys_platform == 'darwin'",
     "python-fcl>=0.7.0.11",
     "trimesh>=4.0",
-    "scipy>=1.11",           # trimesh mesh graphs: scripts/paint_fr5_urdf.py (3D robot view)
+    "scipy>=1.11",           # trimesh mesh graphs: spectra/scripts/paint_fr5_urdf.py (3D robot view)
 ]
 # Vision + registration on THIS machine: Mufasa / GPU servers, and the robot PC
 # only when mufasa.enabled is false. Model-independent: what a reconstruction

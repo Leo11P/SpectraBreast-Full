@@ -47,7 +47,7 @@ def _import_pycolmap():
     try:
         import pycolmap
     except ModuleNotFoundError as exc:
-        raise RuntimeError(f"pycolmap is not installed ({exc}): bash Setup_env.sh colmap "
+        raise RuntimeError(f"pycolmap is not installed ({exc}): bash spectra/scripts/2RunOnMufasa/Setup_env.sh colmap "
                            "(or uv sync --extra processing --extra colmap in .venv-colmap).") from exc
     return pycolmap
 
@@ -236,7 +236,7 @@ def run_colmap(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstru
     pycolmap = _import_pycolmap()
     if not getattr(pycolmap, "has_cuda", False):
         raise RuntimeError("This pycolmap has no CUDA: PatchMatch stereo needs it. Install the "
-                           "colmap extra (pycolmap-cuda12) with bash Setup_env.sh colmap.")
+                           "colmap extra (pycolmap-cuda12) with bash spectra/scripts/2RunOnMufasa/Setup_env.sh colmap.")
     sp = sparse_and_undistort(ccfg, inputs, "colmap")
     mvs_dir, names, K_gt, T_gt, ws = sp["mvs_dir"], sp["names"], sp["K_gt"], sp["T_gt"], sp["ws"]
     sparse_info = sp["sparse_info"]

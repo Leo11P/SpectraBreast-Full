@@ -1,6 +1,7 @@
 """Tab 1 · Run — the pipelines, their options, what they need, the progress."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -11,6 +12,10 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (Button, Checkbox, Collapsible, Input, Label, OptionList, RichLog,
                              Select, Static)
 from textual.widgets.option_list import Option
+
+# "no selection" of a Select: Select.NULL since Textual 0.86 (it was Select.BLANK;
+# in Textual 8 Select.BLANK is Widget.BLANK = False, an illegal value)
+NO_SELECTION = getattr(Select, "NULL", None) or Select.BLANK
 
 from . import config_io, schema
 from .theme import ACC, ERR, MUTED, OK, WARN
@@ -117,14 +122,38 @@ def _full_confirm(o, ctx):
 def _cal_args(o, ctx):
     if o["what"] == "all":
         return ["calibrate"]
-    if o["what"] == "intrinsics":
-        return ["calibrate", "intrinsics"]
+    if o["what"] in ("intrinsics", "hsi"):          # modalities without a step
+        return ["calibrate", o["what"]]
     return ["calibrate", o["what"], o["step"]]
 
 
 def _cal_camera(o):
     return o["what"] == "all" or (o["what"] in ("calibration", "validation")
                                   and o["step"] in ("acquire", "full"))
+
+
+def _cal_robot(o):
+    return _cal_camera(o)
+
+
+def _probe_robot(o):
+    return o["step"] in ("acquire", "full")
+
+
+def _probe_confirm(o, c):
+    if not _probe_robot(o):
+        return ""
+    return ("Probe calibration puts the arm in DRAG mode (free to move by hand). Hold "
+            "the arm.\n\nKeep the flat face of the probe in the conical seat and change "
+            "the orientation; in the OpenCV window ENTER saves the pose, q / Esc ends "
+            "(then the tip is solved). Each run = one seat placement. Continue?")
+
+
+def _cal_confirm(o, c):
+    return ("Calibration puts the arm in DRAG mode (free to move by hand). Hold the arm."
+            "\n\nAn OpenCV window opens with the chessboard preview (also mirrored in "
+            "Rerun): click it, then ENTER saves a view, q / Esc ends. Continue?"
+            if _cal_camera(o) else "")
 
 
 PIPELINES: list[Pipeline] = [
@@ -165,20 +194,24 @@ PIPELINES: list[Pipeline] = [
               Opt("all", "every sample", "switch", default=False),
               Opt("dry", "dry run", "switch", default=False)],
              _val_args, where="compute"),
-    Pipeline("calibrate", "Camera calibration", "intrinsics + hand-eye, arm moved by hand",
+    Pipeline("calibrate", "Calibration", "intrinsics + hand-eye (arm moved by hand) · HSI camera intrinsics",
              [Opt("what", "part", "select", (("whole procedure", "all"),
                                              ("hand-eye calibration", "calibration"),
                                              ("validation of the hand-eye", "validation"),
-                                             ("intrinsics only", "intrinsics")), "all"),
+                                             ("intrinsics only", "intrinsics"),
+                                             ("HSI camera intrinsics (photos, no robot)",
+                                              "hsi")), "all"),
               Opt("step", "step", "select", (("full", "full"), ("acquire views", "acquire"),
                                              ("solve", "calibrate"), ("validate", "validate")),
                   "full")],
-             _cal_args, camera=_cal_camera, robot=_cal_camera,
-             confirm=lambda o, c: ("Calibration puts the arm in DRAG mode (free to move by "
-                                   "hand). Hold the arm.\n\nAn OpenCV window opens with the "
-                                   "chessboard preview (also mirrored in Rerun): click it, then "
-                                   "ENTER saves a view, q / Esc ends. Continue?"
-                                   if _cal_camera(o) else "")),
+             _cal_args, camera=_cal_camera, robot=_cal_robot, confirm=_cal_confirm),
+    Pipeline("probe", "Probe tip calibration", "pivot the flat face in a conical seat (arm by hand) → TCP",
+             [Opt("step", "step", "select", (("full — acquire poses + solve", "full"),
+                                             ("acquire poses (one seat placement)", "acquire"),
+                                             ("solve only (every session)", "calibrate")),
+                  "full", help="output: DATA/probe_calibration/output/tcp.json")],
+             lambda o, ctx: ["calibrate", "probe", o["step"]],
+             robot=_probe_robot, confirm=_probe_confirm),
     Pipeline("space", "Quick look · Hugging Face", "VGGT-Omega on the public Space",
              [], lambda o, ctx: ["space", "--yes", *(["--sample", ctx["sample"]]
                                                     if ctx.get("sample") else [])],
@@ -310,7 +343,18 @@ class RunTab(Horizontal):
 
     # ------------------------------------------------------ parameters
     def build_params(self) -> None:
-        self.run_worker(self._build_params(self.current), group="params", exclusive=True)
+        # Not exclusive=True: cancelling a build inside remove_children() leaves the
+        # panel half torn down (it froze on a backend change, which asks for two
+        # builds in a row). Builds run one at a time and only the latest one runs.
+        self._params_gen = getattr(self, "_params_gen", 0) + 1
+        self.run_worker(self._build_params_latest(self._params_gen), group="params")
+
+    async def _build_params_latest(self, gen: int) -> None:
+        if not hasattr(self, "_params_lock"):
+            self._params_lock = asyncio.Lock()
+        async with self._params_lock:
+            if gen == self._params_gen:
+                await self._build_params(self.current)
 
     @staticmethod
     def _wid(path: str) -> str:
@@ -389,7 +433,7 @@ class RunTab(Horizontal):
             opts = [str(o) for o in f.options]
             if v is not None and str(v) not in opts:
                 opts = [str(v)] + opts
-            w = Select([(o, o) for o in opts], value=str(v) if v is not None else Select.BLANK,
+            w = Select([(o, o) for o in opts], value=str(v) if v is not None else NO_SELECTION,
                        allow_blank=v is None or f.nullable, id=wid, compact=True)
         elif f.kind == "stages":
             chosen = list(v or [])
@@ -460,7 +504,7 @@ class RunTab(Horizontal):
     def _opt_sel(self, ev: Select.Changed) -> None:
         f = getattr(self, "_pmap", {}).get(ev.select.id or "")
         if f is not None:
-            v = None if ev.value is Select.BLANK else ev.value
+            v = None if ev.value is NO_SELECTION else ev.value
             if v != (None if self.app.value(f.path) is None else str(self.app.value(f.path))):
                 self._param_changed(f, v)
             return

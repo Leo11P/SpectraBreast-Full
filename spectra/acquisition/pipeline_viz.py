@@ -214,6 +214,7 @@ class PipelineViz:
                                                   CB.get("margin_mm", 10.0)))
         tip = None if ee is None else ee.get("probe_tip_flange_mm")
         viz.PROBE_TIP_FLANGE_M = None if tip is None else np.asarray(tip, float) / 1000.0
+        viz.PROBE_TIP_FLANGE_R = None if ee is None else ee.get("probe_tip_flange_R")
         if ee is not None:
             print(f"[viz] end effector: {end_effector.describe(ee)}")
 

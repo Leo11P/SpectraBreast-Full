@@ -1305,6 +1305,7 @@ def build_and_export_pointcloud_streaming(
     reflectance_norm=True,
     chunk_size=100_000,
     proj_chunk=500_000,
+    hsi_maps=None,
 ):
     """
     Costruisce ed esporta il point cloud spettrale in modalità streaming,
@@ -1326,7 +1327,9 @@ def build_and_export_pointcloud_streaming(
     ----------
     cube             : (rows_hsi, cols_hsi, bands) float32
     xyz_map          : (H_r, W_r, 3) float32  — coordinate 3D per pixel render
-    H_inv            : (3,3) omografia inversa render_px -> HSI_px
+    H_inv            : (3,3) omografia inversa render_px -> HSI_px (None con hsi_maps)
+    hsi_maps         : (col_map, row_map) (H_r, W_r) float, pixel HSI di ogni pixel
+                       render (NaN = non visto): sostituisce H_inv (registrazione PnP)
     output_ply_path  : percorso PLY di output (None = skip)
     output_npz_prefix: prefisso per i file memmap (None = skip)
     wavelengths      : lista lunghezze d'onda in nm (opzionale)
@@ -1342,7 +1345,12 @@ def build_and_export_pointcloud_streaming(
     """
     H_r, W_r, _           = xyz_map.shape
     rows_hsi, cols_hsi, bands = cube.shape
-    H_inv32 = H_inv.astype(np.float32)
+    H_inv32 = H_inv.astype(np.float32) if H_inv is not None else None
+    if hsi_maps is not None:
+        map_col = np.asarray(hsi_maps[0], np.float32).reshape(-1)
+        map_row = np.asarray(hsi_maps[1], np.float32).reshape(-1)
+    elif H_inv32 is None:
+        raise ValueError("build_and_export_pointcloud_streaming: H_inv or hsi_maps needed")
     xyz_flat = xyz_map.reshape(-1, 3)   # view, nessuna copia
     N_total  = H_r * W_r
 
@@ -1371,15 +1379,19 @@ def build_and_export_pointcloud_streaming(
         local_hit  = np.where(mesh_local)[0]
         global_hit = (s + local_hit).astype(np.int32)
 
-        col_r = (global_hit % W_r).astype(np.float32)
-        row_r = (global_hit // W_r).astype(np.float32)
-        pts   = np.column_stack([col_r, row_r])
-        hsi   = cv2.perspectiveTransform(
-            pts.reshape(-1, 1, 2), H_inv32
-        ).reshape(-1, 2)
+        if hsi_maps is not None:
+            col_h = map_col[global_hit]          # NaN -> fuori FOV (confronti False)
+            row_h = map_row[global_hit]
+        else:
+            col_r = (global_hit % W_r).astype(np.float32)
+            row_r = (global_hit // W_r).astype(np.float32)
+            pts   = np.column_stack([col_r, row_r])
+            hsi   = cv2.perspectiveTransform(
+                pts.reshape(-1, 1, 2), H_inv32
+            ).reshape(-1, 2)
 
-        col_h = hsi[:, 0]
-        row_h = hsi[:, 1]
+            col_h = hsi[:, 0]
+            row_h = hsi[:, 1]
         in_fov = ((col_h >= border_px) & (col_h <= cols_hsi - 1 - border_px) &
                   (row_h >= border_px) & (row_h <= rows_hsi - 1 - border_px))
         if not in_fov.any():
@@ -1682,6 +1694,7 @@ def run_full_pipeline(
     sample_name            = 'sample',
     precomputed_render     = None,     # render point cloud pre-calcolato (GPU)
                                        # tuple (render_rgb, depth_map, xyz_map, origin_xy, res)
+    lookup_method          = 'bilinear',  # registration.lookup: bilinear | bicubic
     precomputed_render_reg = None,     # render registrazione pre-calcolato (GPU, res più grossolana)
                                        # stessa struttura; se None e precomputed_render fornito,
                                        # usa precomputed_render anche per la registrazione
@@ -1904,17 +1917,11 @@ def run_full_pipeline(
         # Griglia unica: gli errori sono identici, non ricalcolare
         err3d_dict_pc = err3d_dict
 
-    # Scelta metodo migliore
-    best_method = 'bilinear'
-    if err3d_dict is not None:
-        eb = err3d_dict['bilinear']; ec = err3d_dict['bicubic']
-        eb_v = eb[~np.isnan(eb)] if eb.size else np.array([])
-        ec_v = ec[~np.isnan(ec)] if ec.size else np.array([])
-        m_bil = float(eb_v.mean()) if eb_v.size else float('inf')
-        m_bic = float(ec_v.mean()) if ec_v.size else float('inf')
-        best_method = 'bicubic' if m_bic < m_bil else 'bilinear'
-        print(f"\n[Method] Best 3D lookup: {best_method.upper()}  "
-              f"(bilinear={m_bil:.4f} mm, bicubic={m_bic:.4f} mm)")
+    # Lookup 3D: il metodo del config (registration.lookup), non quello con
+    # l'errore minore sui marker (la scelta non dipende piu' dai dati di test).
+    # Entrambi gli errori restano nel report Excel come informazione.
+    best_method = lookup_method if lookup_method in ('bilinear', 'bicubic') else 'bilinear'
+    print(f"\n[Method] 3D lookup: {best_method.upper()} (registration.lookup)")
 
     err3d_mm  = err3d_dict[best_method] if err3d_dict is not None else None
     coords_3d_h = (coords_3d_h_bic if best_method == 'bicubic'
@@ -2031,7 +2038,7 @@ def run_full_pipeline(
                          ('bicubic',  err3d_dict['bicubic'])):
             v = arr[~np.isnan(arr)]
             if v.size:
-                best_lbl = ' <-- best' if tag == best_method else ''
+                best_lbl = ' <-- used' if tag == best_method else ''
                 print(f"  3D REG {tag:<8s} mean: {v.mean():.4f} mm  "
                       f"median: {np.median(v):.4f} mm{best_lbl}")
     if dual and err3d_dict_pc is not None:
@@ -2057,7 +2064,8 @@ def run_full_pipeline(
         'err3d_mm': err3d_mm,
         'err3d_dict': err3d_dict,
         'err3d_dict_pc': err3d_dict_pc if dual else None,
-        'best_method': best_method,
+        'best_method': best_method,          # = lookup_method (nome storico)
+        'lookup_method': best_method,
         'pts_render_h': pts_render_h,
         'coords_3d_h': coords_3d_h,
         'coords_3d_h_bilinear': coords_3d_h_bil,
@@ -2068,6 +2076,7 @@ def run_full_pipeline(
         # Render point cloud  (alias 'render_rgb' per retrocompatibilità)
         'render_rgb': render_rgb_pc, 'depth_map': depth_map_pc,
         'xyz_map': xyz_map_pc, 'origin_xy': origin_xy_pc,
+        'res_reg': res_reg_actual, 'res_pc': res_pc_actual,
         # HSI
         'cube': cube, 'hsi_2d': hsi_2d, 'wavelengths': wavelengths,
         # Point cloud (streaming: xyz e spectra non sono in RAM, usa i file esportati)

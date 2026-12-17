@@ -30,8 +30,13 @@ the flange Z and X axes.
 
 No ``end_effector`` section -> None: the callers fall back to the camera box
 alone (previous behaviour).
+
+Probe tip: <data_root>/probe_calibration/output/tcp.json (``spectra calibrate
+probe``: face centre and frame, z = probe axis) when it exists, else
+``probe_tip_cad_mm`` (flange orientation).
 """
 
+import json
 import os
 
 import numpy as np
@@ -39,6 +44,23 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))          # .../spectra/acquisition
 REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
 CAMERA_TYPES = ("gc1020c", "realsense")
+TCP_JSON = os.path.join("probe_calibration", "output", "tcp.json")   # relative to data_root
+
+
+def calibrated_tip(data_root):
+    """(p_face mm, R 3x3) of the probe tip in the flange frame from tcp.json,
+    or None when there is no (readable) calibration."""
+    path = os.path.join(data_root, TCP_JSON)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        T = np.asarray(d["T_flange_tip"], float)
+        return np.asarray(d["p_face_flange_mm"], float).ravel()[:3], T[:3, :3]
+    except (OSError, ValueError, KeyError) as e:
+        print(f"[end_effector] {path} unreadable ({e}): probe tip from probe_tip_cad_mm")
+        return None
 
 
 def _unit(v, what):
@@ -98,10 +120,15 @@ def resolve(acq_cfg, camera_type=None, data_root=None):
         bodies.append({"name": "camera_box", "kind": "camera_box"})
     if not bodies:
         raise SystemExit(f"[end_effector] mount {mount!r} has no meshes and no camera_box")
-    tip = None
-    if m.get("probe") and ee.get("probe_tip_cad_mm") is not None:
-        p = np.append(np.asarray(ee["probe_tip_cad_mm"], float).ravel()[:3], 1.0)
-        tip = (T_c2f @ p)[:3]
+    tip, tip_R, tip_src = None, None, None
+    if m.get("probe"):
+        cal = calibrated_tip(root)
+        if cal is not None:
+            tip, tip_R = cal
+            tip_src = "tcp.json"
+        elif ee.get("probe_tip_cad_mm") is not None:
+            p = np.append(np.asarray(ee["probe_tip_cad_mm"], float).ravel()[:3], 1.0)
+            tip, tip_src = (T_c2f @ p)[:3], "CAD"
     lens = None
     if cam is not None and ee.get(f"{cam}_lens_axis_cad_mm") is not None:
         q = np.append(np.asarray(ee[f"{cam}_lens_axis_cad_mm"], float).ravel()[:3], 1.0)
@@ -116,6 +143,8 @@ def resolve(acq_cfg, camera_type=None, data_root=None):
         "margin_mm": float(ee.get("margin_mm", 3.0)),
         "ignore_links": [str(x) for x in (ee.get("ignore_links") or ["wrist3_link"])],
         "probe_tip_flange_mm": tip,
+        "probe_tip_flange_R": tip_R,          # None = flange orientation
+        "probe_tip_source": tip_src,          # tcp.json | CAD | None
         "stl_dir": stl_dir,
     }
 
@@ -207,5 +236,6 @@ def describe(spec):
     parts = [f"{b['name']} ({'STL' if b['kind'] == 'mesh' else 'box from camera_box'})"
              for b in spec["bodies"]]
     tip = spec.get("probe_tip_flange_mm")
-    tip_s = "" if tip is None else f", probe tip [{tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}] mm in the flange"
+    tip_s = "" if tip is None else (f", probe tip [{tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}] mm "
+                                    f"in the flange ({spec.get('probe_tip_source') or 'CAD'})")
     return f"mount {spec['mount']}: " + " + ".join(parts) + tip_s

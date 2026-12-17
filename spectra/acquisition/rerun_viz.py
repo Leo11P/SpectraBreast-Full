@@ -31,6 +31,7 @@ CAM_PINHOLE_DISTANCE_M = 0.075
 COLLISION_EDGE_RADIUS_M = 0.0015  # collision box border (Boxes3D)
 PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
 PROBE_TIP_FLANGE_M = None         # probe tip in the flange frame (m), None = no probe mounted
+PROBE_TIP_FLANGE_R = None         # its orientation (3x3, tcp.json), None = the flange axes
 TOOL_MESH_COLOR = [255, 165, 0, 90]   # end-effector CAD meshes (semi-transparent)
 PROBE_TIP_AXIS_M = 0.02           # length of the probe tip axes
 
@@ -124,7 +125,7 @@ def _frame_name(name):
     return "ee_" + "".join(c if c.isalnum() else "_" for c in name.lower())
 
 
-def log_tool(T_flange, meshes, tip_flange_m=None):
+def log_tool(T_flange, meshes, tip_flange_m=None, tip_flange_R=None):
     """The end-effector as it is mounted (acquisition.end_effector): the CAD
     meshes (probe + flange connector + camera, ...) and the probe tip frame,
     under world/tool. Never hidden by a cell layout (unlike world/collision),
@@ -133,6 +134,7 @@ def log_tool(T_flange, meshes, tip_flange_m=None):
     T_flange: the flange (controller tool 0) in wrist3_link (4x4, m).
     meshes: [(name, vertices_m [N,3], faces [M,3])] in the flange frame.
     tip_flange_m: probe tip in the flange (m), None = no probe.
+    tip_flange_R: its orientation in the flange (3x3, tcp.json), None = the flange axes.
     Meshes are logged once (static); only the transforms are re-logged."""
     import rerun as rr
 
@@ -153,7 +155,8 @@ def log_tool(T_flange, meshes, tip_flange_m=None):
                    static=True)
             _LOGGED_MESHES.add(frame)
     if tip_flange_m is not None:
-        T_tip = T_flange @ np.block([[np.eye(3), np.asarray(tip_flange_m, float).reshape(3, 1)],
+        R_tip = np.eye(3) if tip_flange_R is None else np.asarray(tip_flange_R, float)
+        T_tip = T_flange @ np.block([[R_tip, np.asarray(tip_flange_m, float).reshape(3, 1)],
                                      [np.zeros((1, 3)), np.ones((1, 1))]])
         entity = f"{TOOL_ROOT}/probe_tip"
         rr.log(entity, rr.Transform3D(translation=T_tip[:3, 3], mat3x3=T_tip[:3, :3],
@@ -178,7 +181,7 @@ def _log_tool(col_model):
     meshes = [(name, *geom) for name, kind, _T, geom in col_model.tool_bodies_in_flange()
               if kind == "mesh"]
     if meshes or PROBE_TIP_FLANGE_M is not None:
-        log_tool(col_model.T_flange2tcp, meshes, PROBE_TIP_FLANGE_M)
+        log_tool(col_model.T_flange2tcp, meshes, PROBE_TIP_FLANGE_M, PROBE_TIP_FLANGE_R)
 
 
 def _log_collision_boxes(col_model, joints_deg):

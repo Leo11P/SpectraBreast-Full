@@ -44,7 +44,7 @@ for p in (ACQ, ACQ / "fairino"):
 
 URDF = ACQ / "fairino_description" / "urdf" / "fairino5_v6.urdf"
 # 3D view only: same robot with the orange joint rings as separate meshes
-# (scripts/paint_fr5_urdf.py); falls back to the plain URDF. Collision: URDF.
+# (spectra/scripts/paint_fr5_urdf.py); falls back to the plain URDF. Collision: URDF.
 URDF_VIEW = URDF.with_name("fairino5_v6_painted.urdf")
 URDF_VIEW = URDF_VIEW if URDF_VIEW.exists() else URDF
 W = "world"
@@ -204,7 +204,7 @@ class LiveViewer:
                           child_frame="camera_image"))
 
     def _load_tool(self):
-        """(meshes, tip) of acquisition.end_effector in the flange frame (m),
+        """(meshes, tip, tip_R) of acquisition.end_effector in the flange frame (m),
         None when the section is missing or the STL cannot be read."""
         try:
             import end_effector
@@ -218,7 +218,7 @@ class LiveViewer:
             tip = spec.get("probe_tip_flange_mm")
             tip = None if tip is None else np.asarray(tip, float) / 1000.0
             log(end_effector.describe(spec))
-            return meshes, tip
+            return meshes, tip, spec.get("probe_tip_flange_R")
         except (SystemExit, Exception) as e:
             log(f"end effector not drawn ({e})")
             return None

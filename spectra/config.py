@@ -236,6 +236,23 @@ class RegistrationSweep(BaseModel):
         return value
 
 
+class RegistrationPnP(BaseModel):
+    """PnP registration with the HSI camera intrinsics, ALWAYS computed alongside
+    the homography (outputs with a ``_pnp`` suffix). Skipped with a warning
+    when the intrinsics file is missing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # null → the output of `spectra calibrate hsi` (calibration.hsi.output_dir,
+    # default <data_root>/HSI_calibration/output/intrinsics/intrinsics_opencv.json)
+    intrinsics: Optional[Path] = None
+    ransac_reproj_px: float = Field(default=3.0, gt=0.0)    # solvePnPRansac, >= 2 markers
+    refine: bool = True                                      # Levenberg-Marquardt after the solve
+    occlusion_tol_mm: float = Field(default=1.0, ge=0.0)    # z-buffer tolerance
+    max_view_angle_deg: float = Field(default=85.0, gt=0.0, le=180.0)  # drop grazing points
+    save_pointcloud: bool = True                             # spectral_pointcloud_<sample>_pnp.*
+
+
 class RegistrationConfig(BaseModel):
     """Top-level registration config (HSI→mesh + spectral point cloud)."""
 
@@ -246,6 +263,9 @@ class RegistrationConfig(BaseModel):
     # Picks the file `paths.mesh` is derived from when it is null; the loader
     # tells the two apart by content (faces or not).
     source: Literal["mesh", "cloud"] = "mesh"
+    # 3D lookup on the render (region mapping, reported 3D error): fixed by the
+    # config, no longer the one with the lower marker error.
+    lookup: Literal["bilinear", "bicubic"] = "bilinear"
     paths:       RegistrationPaths       = Field(default_factory=RegistrationPaths)
     detection:   RegistrationDetection   = Field(default_factory=RegistrationDetection)
     roi:         RegistrationRoiAlign    = Field(default_factory=RegistrationRoiAlign)
@@ -253,6 +273,7 @@ class RegistrationConfig(BaseModel):
     pointcloud:  RegistrationPointcloud  = Field(default_factory=RegistrationPointcloud)
     export:      RegistrationExport      = Field(default_factory=RegistrationExport)
     rerun:       RegistrationRerun       = Field(default_factory=RegistrationRerun)
+    pnp:         RegistrationPnP         = Field(default_factory=RegistrationPnP)
     batch:       RegistrationBatch       = Field(default_factory=RegistrationBatch)
     sweep:       RegistrationSweep       = Field(default_factory=RegistrationSweep)
 
@@ -350,6 +371,89 @@ class CalibrationCamera(BaseModel):
     white_balance: Optional[float] = None
 
 
+class HsiChessboard(BaseModel):
+    """Plain chessboard for the hyperspectral-camera intrinsics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    folder: str = "Chessboard"                   # relative to calibration.hsi.data_dir
+    inner_corners: List[int] = Field(default_factory=lambda: [7, 4])   # (columns, rows)
+    square_size_mm: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("inner_corners")
+    @classmethod
+    def _two_sizes(cls, value: List[int]) -> List[int]:
+        if len(value) != 2 or min(value) < 2:
+            raise ValueError(f"calibration.hsi.chessboard.inner_corners must be [cols, rows] "
+                             f"of inner corners (>= 2), got {value!r}")
+        return value
+
+
+class HsiCharuco(BaseModel):
+    """ChArUco board for the hyperspectral-camera intrinsics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    folder: str = "Aruco"                        # relative to calibration.hsi.data_dir
+    squares: List[int] = Field(default_factory=lambda: [8, 5])   # SQUARES (columns, rows)
+    square_size_mm: float = Field(default=15.0, gt=0.0)
+    marker_size_mm: float = Field(default=9.45, gt=0.0)
+    dictionary: str = "DICT_4X4_50"              # any cv2.aruco.DICT_* name
+    legacy_pattern: bool = False                 # boards made with OpenCV < 4.6, even rows
+    min_corners: int = Field(default=6, ge=4)    # views with fewer ChArUco corners are skipped
+
+    @field_validator("squares")
+    @classmethod
+    def _two_sizes(cls, value: List[int]) -> List[int]:
+        if len(value) != 2 or min(value) < 2:
+            raise ValueError(f"calibration.hsi.charuco.squares must be [cols, rows] "
+                             f"of squares (>= 2), got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _marker_fits(self) -> "HsiCharuco":
+        if self.marker_size_mm >= self.square_size_mm:
+            raise ValueError("calibration.hsi.charuco.marker_size_mm must be smaller than "
+                             "square_size_mm")
+        return self
+
+
+class CalibrationProbe(BaseModel):
+    """Probe tip (TCP) by pivoting the flat face in a fixed conical seat:
+    `spectra calibrate probe`. The pivot is on the axis, tip_radius_mm *
+    tan(cone_half_angle_deg) behind the centre of the face."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tip_radius_mm: Optional[float] = Field(default=None, gt=0.0)    # MEASURED, needed to calibrate
+    cone_half_angle_deg: float = Field(default=45.0, gt=0.0, lt=90.0)
+    max_tilt_deg: float = Field(default=20.0, gt=0.0)
+    min_tilt_span_deg: float = Field(default=30.0, ge=0.0)
+    n_poses: int = Field(default=20, ge=1)
+    outlier_sigma: float = Field(default=2.5, ge=0.0)
+    max_cad_diff_mm: float = Field(default=3.0, gt=0.0)
+    sessions: List[str] = Field(default_factory=list)              # input/ sub-folders; empty = all
+
+
+class CalibrationHsi(BaseModel):
+    """Intrinsics of the hyperspectral camera from still images (no robot):
+    `spectra calibrate hsi`. Both boards are calibrated; the lower RMS wins."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    data_dir: Optional[str] = None               # null -> <data_root>/HSI_calibration
+    output_dir: Optional[str] = None             # null -> <data_dir>/output/intrinsics
+    min_views_warn: int = Field(default=10, ge=1)
+    # a board whose fx / fy std exceeds this % of f is rejected (not saved)
+    max_focal_std_pct: float = Field(default=2.0, gt=0.0)
+    # cv2.calibrateCamera flags without the CALIB_ prefix, e.g. [FIX_K3, ZERO_TANGENT_DIST]
+    flags: List[str] = Field(default_factory=list)
+    chessboard: HsiChessboard = Field(default_factory=HsiChessboard)
+    charuco:    HsiCharuco    = Field(default_factory=HsiCharuco)
+
+
 class CalibrationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -359,6 +463,8 @@ class CalibrationConfig(BaseModel):
     acquisition: CalibrationAcquisition = Field(default_factory=CalibrationAcquisition)
     validation:  CalibrationValidation  = Field(default_factory=CalibrationValidation)
     camera:      CalibrationCamera      = Field(default_factory=CalibrationCamera)
+    hsi:         CalibrationHsi         = Field(default_factory=CalibrationHsi)
+    probe:       CalibrationProbe       = Field(default_factory=CalibrationProbe)
 
 
 # =============================================================================
@@ -443,8 +549,26 @@ class ValidationVision(BaseModel):
 class ValidationRegistrationThresholds(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reproj_px: float = Field(default=2.0, gt=0.0)    # protocol phase 2: < 2 px
-    tre_mm: float = Field(default=1.5, gt=0.0)       # protocol phase 2: TRE < 1.5 mm
+    reproj_px: float = Field(default=2.0, gt=0.0)    # information only (no longer a check)
+    tre_mm: float = Field(default=1.5, gt=0.0)       # check: mean 3D error (TRE, bersagli vs RGB)
+
+
+class ValidationRegistrationTargets(BaseModel):
+    """The bersagli of the phantom found in the HSI image (validation/targets.py):
+    registration error above the marker plane (parallax), against their CAD
+    position moved to the output frame by the markers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    #: bright = bersaglio lighter than the phantom in the HSI image | dark.
+    polarity: Literal["bright", "dark"] = "bright"
+    #: around the predicted pixel; capped at 45% of the smallest spacing between bersagli
+    search_radius_mm: float = Field(default=6.0, gt=0.0)
+    min_contrast: float = Field(default=20.0, ge=0.0)   # spot peak - background, grey 0-255
+    #: only holes whose axis is within this angle of Z (the HSI camera looks from above;
+    #: the phantoms have bersagli on faces inclined up to ~75 deg)
+    max_axis_tilt_deg: float = Field(default=80.0, gt=0.0, lt=90.0)
 
 
 class ValidationRegistration(BaseModel):
@@ -457,10 +581,11 @@ class ValidationRegistration(BaseModel):
     #: Markers the homography is fitted on, at least (hold-out needs one more).
     min_fit_markers: int = Field(default=3, ge=1)
     #: 3D lookup on the render: bicubic (bilinear where the 4x4 is incomplete) | bilinear.
-    lookup: Literal["bicubic", "bilinear"] = "bicubic"
+    lookup: Literal["bicubic", "bilinear"] = "bilinear"
     thresholds: ValidationRegistrationThresholds = Field(
         default_factory=ValidationRegistrationThresholds)
     save_overlay: bool = True                       # overlay.png
+    targets: ValidationRegistrationTargets = Field(default_factory=ValidationRegistrationTargets)
 
 
 class ValidationConfig(BaseModel):

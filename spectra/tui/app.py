@@ -114,7 +114,7 @@ class SpectraTUI(App):
                 yield Static("", id="p-simba", classes="pill off")
                 yield Static("", id="barfill")
                 yield Button("⇅ NetSet", id="netset", compact=True,
-                             tooltip="network setup: runs scripts/net_up (.sh / .ps1) with "
+                             tooltip="network setup: runs spectra/scripts/net_up (.sh / .ps1) with "
                                      "administrator rights — puts this PC on the robot and "
                                      "camera subnets")
                 yield Button("■ STOP ROBOT", id="rstop", variant="error", compact=True,
@@ -586,6 +586,26 @@ class SpectraTUI(App):
             out.append(chip("ok" if d else "err", f"vision {d}" if d else "no vision result"))
         if pid == "space":
             out.append(chip("warn", "uploads data"))
+        if pid == "probe":
+            out += self._probe_readiness(rl, data)
+        return out
+
+    def _probe_readiness(self, rl: str, data: Path) -> list[str]:
+        from .run_tab import chip
+        cal = self.raw.get("calibration") or {}
+        pr = cal.get("probe") or {}
+        ee = (self.raw.get("acquisition") or {}).get("end_effector") or {}
+        r = pr.get("tip_radius_mm")
+        pdir = data / "probe_calibration"
+        sessions = [d for d in (pdir / "input").glob("*") if d.is_dir() and any(d.glob("posa*.txt"))]
+        out = [chip(rl, "robot"),
+               chip("ok" if r else "err", f"tip r {r:g} mm" if r else "tip radius not set"),
+               chip("ok" if sessions else "warn", f"{len(sessions)} sessions" if sessions
+                    else "no poses yet")]
+        if "probe" not in str(ee.get("mount", "")):
+            out.append(chip("warn", f"mount {ee.get('mount', '?')}: no probe"))
+        if (pdir / "output" / "tcp.json").exists():
+            out.append(chip("ok", "tcp.json"))
         return out
 
     def _calibrated(self) -> bool:
@@ -831,7 +851,7 @@ class SpectraTUI(App):
         TUI has no terminal for a sudo prompt. See spectra/oscompat.py."""
         from ..oscompat import WINDOWS, net_up_command
         argv, how = net_up_command(REPO)
-        name = r"scripts\net_up.ps1" if WINDOWS else "scripts/net_up.sh"
+        name = r"spectra\scripts\net_up.ps1" if WINDOWS else "spectra/scripts/net_up.sh"
         self.log_line(f"⇅ NetSet: running {name} ({how})…", ACC, "tui")
         try:
             proc = await asyncio.create_subprocess_exec(

@@ -35,6 +35,11 @@
 #       input/{calibration,validation}/      imgXXXX.png + posaXXXX.txt
 #       output/{calibration,intrinsics,validation}/
 #
+#   Probe tip calibration (`spectra calibrate probe`, robot PC)
+#
+#     DATA/probe_calibration/input/<YYYYmmdd_HHMMSS>/posaXXXX.txt
+#     DATA/probe_calibration/output/tcp.json
+#
 #   Re-running any command on the same day OVERWRITES that day's stage folder.
 #
 # ABSOLUTE PATHS
@@ -87,8 +92,8 @@ stages: #["acquisition", "vision"]
 # enabled: true  → `spectra vision`, `spectra registration` and the vision /
 #                  registration stages of `spectra full` run on simba: inputs
 #                  are uploaded (only what changed), a job runs there (one at a
-#                  time), pull_patterns come back. Network: scripts/simba_setup.sh
-#                  (on simba) + scripts/net_up.sh (here). Check: python -m spectra.simba
+#                  time), pull_patterns come back. Network: spectra/scripts/simba_setup.sh
+#                  (on simba) + spectra/scripts/net_up.sh (here). Check: python -m spectra.simba
 # simba.enabled and mufasa.enabled both false → everything runs on this PC.
 simba:                               # GPU workstation on the cell switch (successor of Mufasa)
   enabled: true                      # vision / registration / validation run there
@@ -477,6 +482,55 @@ calibration:
     auto_white_balance: true     # set false ONLY together with a tuned white_balance
     white_balance: null          # kelvin, used only if auto_white_balance = false
 
+  # Hyperspectral camera intrinsics (`spectra calibrate hsi`), from still images,
+  # no robot. Each enabled board is calibrated separately and the one with the
+  # LOWER RMS reprojection error is written to
+  # <output_dir>/intrinsics_opencv.json (same format as the robot camera's).
+  # Intrinsics do not depend on the absolute board scale, but keep the sizes
+  # right (and the ChArUco marker/square RATIO exact: detection depends on it).
+  hsi:
+    data_dir:   null             # null -> <data_root>/HSI_calibration
+    output_dir: null             # null -> <data_dir>/output/intrinsics
+    min_views_warn: 10           # warning below this number of valid views
+    max_focal_std_pct: 2.0       # board REJECTED (not saved) if the std of fx / fy is
+                                 # above this % of f: focal length not constrained
+    flags: []                    # cv2.calibrateCamera flags without CALIB_, e.g.
+                                 # [FIX_K3, ZERO_TANGENT_DIST] (few / frontal views)
+    chessboard:
+      enabled: true
+      folder: Chessboard         # images (*.png/jpg/bmp/tif), relative to data_dir
+      inner_corners: [7, 4]      # INNER corners (columns, rows)
+      square_size_mm: 5      # physical square side (MEASURE IT!)
+    charuco:
+      enabled: true
+      folder: Aruco              # images, relative to data_dir
+      squares: [8, 5]            # SQUARES (columns, rows), not inner corners
+      square_size_mm: 15.0       # physical chessboard square side (MEASURE IT!)
+      marker_size_mm: 9.45       # physical ArUco marker side (measured ratio 0.63)
+      dictionary: DICT_4X4_50    # cv2.aruco.DICT_* name
+      legacy_pattern: false      # true only for boards printed with OpenCV < 4.6
+      min_corners: 6             # views with fewer ChArUco corners are skipped
+
+  # Probe tip (TCP) calibration by pivoting (`spectra calibrate probe [acquire |
+  # calibrate | full]`): the probe as it is, flat tip, no fixture. In drag mode the
+  # flat face is held in a FIXED conical seat (countersink) and the orientation
+  # changed; ENTER saves the flange pose (tool 0). Poses in
+  # DATA/probe_calibration/input/<YYYYmmdd_HHMMSS>/ (one folder per acquisition),
+  # result in DATA/probe_calibration/output/tcp.json (used by Rerun for the tip frame).
+  # The offset along the probe axis is computed, not set:
+  #   offset = -tip_radius_mm * tan(cone_half_angle_deg)
+  # because with the flat face in the cone the point that stays still while
+  # pivoting is on the axis, r*tan(alpha) BEHIND the centre of the face.
+  probe:
+    tip_radius_mm: 4.14          # radius of the flat face (MEASURE IT!), needed to calibrate
+    cone_half_angle_deg: 45      # half-angle of the seat (45 = a 90 deg countersink)
+    max_tilt_deg: 30             # advised max tilt from the mean pose (the probe shoulder may touch the seat)
+    min_tilt_span_deg: 10        # warning below this excursion about either horizontal axis
+    n_poses: 15                  # target poses per acquisition
+    outlier_sigma: 2.5           # pose rejection: residual > median + sigma*std
+    max_cad_diff_mm: 3           # warning when the face centre is farther from the CAD tip
+    sessions: []                 # input/ sub-folders to use; empty = all (each = one seat placement)
+
 
 
 # =============================================================================
@@ -560,9 +614,9 @@ vision:
   # parameters (input size, zoom, thresholds, fusion): switching model = changing
   # this key only; the other sections are ignored. Available: mast3r,
   # vggt_omega, pi3, da3, mapanything, dust3r, pow3r, colmap (README §7.4).
-  # Each model runs in its own environment: bash Setup_env.sh <model>
+  # Each model runs in its own environment: bash spectra/scripts/2RunOnMufasa/Setup_env.sh <model>
   # on Mufasa (README §1.3). Results: RESULTS/<date>/<sample>/<model>-<variant>/.
-  backend: mast3r
+  backend: mvsformerpp
 
   mast3r:
     # Hugging Face repo id (downloaded on first run) or a local .pth path.
@@ -723,7 +777,7 @@ vision:
 
   pow3r:
     # Pow3R, code in pow3r/ (git clone --recursive), weights
-    # pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth (bash Setup_env.sh pow3r)
+    # pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth (bash spectra/scripts/2RunOnMufasa/Setup_env.sh pow3r)
     conditioning: k             # none | k (rays in input) | kpose (+ relative pose of each pair)
     checkpoint: null            # null = pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth
     fix_rays: full              # authors' demo: full | rays | off
@@ -807,6 +861,11 @@ registration:
   #           pixels with no point stay empty
   source: "mesh"
 
+  # 3D lookup on the render (registered regions, reported 3D error):
+  # bilinear (4 neighbours) | bicubic (Catmull-Rom 4x4). Fixed here: no longer
+  # chosen automatically as the one with the lower marker error.
+  lookup: "bilinear"
+
   # null → derived from sample_name + results_date:
   #   hsi_hdr      = DATA/input_registration/<sample>/<sample>_raw.hdr
   #   liveview_png = DATA/input_registration/<sample>/<sample>_raw.png  (ROI only)
@@ -882,6 +941,24 @@ registration:
     rrd_basename:    "spectral.rrd"
     rbl_basename:    "spectral.rbl"
 
+  # PnP registration (perspective HSI camera), ALWAYS computed alongside the
+  # homography, in every mode: pose of the HSI camera from the ArUco corners
+  # (JSON 3D <-> HSI 2D, or LiveView PNG in roi mode) with the intrinsics of
+  # `spectra calibrate hsi`, then every surface point projected into the HSI
+  # image (occlusions and grazing views removed). No parallax error off the
+  # marker plane, unlike the homography. Outputs next to the homography ones:
+  #   <sample>_pnp.json, sheet "PnP" of <sample>_registration_errors.xlsx,
+  #   <sample>_pnp_reprojection.png, <sample>_pnp_view_angle.png,
+  #   spectral_pointcloud_<sample>_pnp.ply / .bin
+  # Batch / sweep summaries get PnP columns. Skipped (warning) without intrinsics.
+  pnp:
+    intrinsics:         null   # null -> calibration.hsi output (intrinsics_opencv.json)
+    ransac_reproj_px:   3.0    # solvePnPRansac threshold (>= 2 markers)
+    refine:             true   # Levenberg-Marquardt refinement on the inliers
+    occlusion_tol_mm:   1.0    # z-buffer: points this far behind the nearest stay visible
+    max_view_angle_deg: 85.0   # drop surface points seen more grazing than this
+    save_pointcloud:    true   # spectral_pointcloud_<sample>_pnp.* (also needs export.save_pointcloud)
+
   # ------------------------------------------------------------------
   # mode == "batch"
   # Scans DATA/input_registration/<sample>/<sample>_raw.hdr. Mesh + ArUco come
@@ -929,7 +1006,7 @@ validation:
   model_label: null                 # name in the summary; null = backend + variant (mast3r-sfm)
   vision:
     source: cloud                    # mesh = surface_mesh.ply (what registration uses) | cloud
-    primary: frame                  # frame | kabsch | icp: the alignment of the summary
+    primary: icp                    # frame | kabsch | icp: the alignment of the summary
     sample_spacing_mm: 0.10         # surface sampling step of STL and reconstruction
     roi_margin_mm: 5.0              # around the phantom (XY box of the STL above the markers)
     occluder_margin_mm: 20.0        # STL around the box that can hide it from the cameras
@@ -951,6 +1028,12 @@ validation:
       save_sheet: true              # fiducials.png: photo crops around each bersaglio
   registration:                     # phase 2: HSI -> 3D, leave-one-marker-out vs the markers of vision
     min_fit_markers: 3              # markers the homography is fitted on, at least
-    lookup: bicubic                 # bicubic | bilinear (3D lookup on the render)
-    thresholds: {reproj_px: 2.0, tre_mm: 1.5}   # protocol phase 2
+    lookup: bilinear                # bilinear | bicubic (3D lookup on the render)
+    thresholds: {reproj_px: 2.0, tre_mm: 1.5}   # check: mean 3D error < tre_mm (markers TRE and bersagli vs RGB); reproj_px = information only, not a check
     save_overlay: true              # overlay.png: detected corners (green) vs hold-out predictions (red)
+    targets:                        # bersagli in the HSI image: error above the marker plane (parallax)
+      enabled: true
+      polarity: bright              # bright = bersaglio lighter than the phantom in the HSI image | dark
+      search_radius_mm: 6.0         # around the predicted pixel; at most 45% of the spacing between bersagli
+      min_contrast: 20              # spot peak - background, grey levels 0-255
+      max_axis_tilt_deg: 80         # only holes facing up within this angle (HSI camera above)

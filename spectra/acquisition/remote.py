@@ -108,6 +108,10 @@ SIMBA_DEFAULTS = {
     "env_dir": "/home/spectra/Desktop/SpectraBreast-Full",
     "sync_code": True, "hf_offline": True, "poll_s": 10,
 }
+# Model code clones + weights of env_dir, linked into repo_dir (the backends
+# look for them at the repo root): mast3r/ pow3r/ (Setup_env.sh), third_party/
+# (MVSFormer++, GeoMVSNet, ...: Setup_extra_models.sh) and checkpoints/.
+MODEL_LINKS = ("mast3r", "pow3r", "third_party", "checkpoints")
 # Synced to simba with the code (sync_code): the package and what it reads at run time
 CODE_SYNC = (("spectra", None, True), (".", ("pyproject.toml",), False))
 JOBS_DIR = ".cache/spectra_jobs"           # on simba, under $HOME: <jobid>.{pid,state,times}
@@ -186,12 +190,12 @@ def check_remote_env(sftp, r, full):
         py = posixpath.join(r["env_dir"], venv, "bin", "python")
         if not r_isfile(sftp, py) and not _r_exists(sftp, py):
             raise SystemExit(f"[remote] {py} (environment of vision.backend {spec.name}) not "
-                             f"found on simba: build it there with `bash Setup_env.sh "
+                             f"found on simba: build it there with `bash spectra/scripts/2RunOnMufasa/Setup_env.sh "
                              f"{spec.name}` in {r['env_dir']} (needs internet)")
         return
     if not r_isfile(sftp, posixpath.join(r["repo_dir"], venv, "pyvenv.cfg")):
         raise SystemExit(f"[remote] {r['repo_dir']}/{venv} (environment of vision.backend "
-                         f"{spec.name}) not found on Mufasa: run `bash Setup_env.sh {spec.name}` "
+                         f"{spec.name}) not found on Mufasa: run `bash spectra/scripts/2RunOnMufasa/Setup_env.sh {spec.name}` "
                          "on the login node first (README §2.2)")
 
 
@@ -771,7 +775,7 @@ def sync_code(sftp, client, r, dry_run=False):
     if not dry_run:
         links = " && ".join(f"ln -sfn {shlex.quote(posixpath.join(r['env_dir'], m))} "
                             f"{shlex.quote(posixpath.join(rd, m))}"
-                            for m in ("mast3r", "pow3r"))
+                            for m in MODEL_LINKS)
         pkg = posixpath.join(rd, ".pkg")
         run_cmd(client, r, f"mkdir -p {shlex.quote(pkg)} && {links} && "
                            f"ln -sfn ../spectra {shlex.quote(posixpath.join(pkg, 'spectra'))}")
