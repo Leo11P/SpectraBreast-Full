@@ -82,7 +82,41 @@ stages: #["acquisition", "vision"]
 
 
 # =============================================================================
-# MUFASA (BioHPC cluster, SLURM) — where vision and registration run
+# SIMBA (GPU workstation on the cell switch) — where vision and registration run
+# =============================================================================
+# enabled: true  → `spectra vision`, `spectra registration` and the vision /
+#                  registration stages of `spectra full` run on simba: inputs
+#                  are uploaded (only what changed), a job runs there (one at a
+#                  time), pull_patterns come back. Network: scripts/simba_setup.sh
+#                  (on simba) + scripts/net_up.sh (here). Check: python -m spectra.simba
+# simba.enabled and mufasa.enabled both false → everything runs on this PC.
+simba:                               # GPU workstation on the cell switch (successor of Mufasa)
+  enabled: true                      # vision / registration / validation run there
+  hosts: ["192.168.50.1", "simba.local"]   # tried in order: cell LAN, then mDNS (IPv6 link-local ok)
+  tailscale_host: null               # fallback once the tailnet is up, e.g. "simba"
+  port: 22
+  user: "spectra"
+  ssh_key_path: null                 # per PC; null = ~/.ssh/id_* + ssh agent
+  repo_dir: "/home/spectra/SpectraBreast-run"          # this PC's code is mirrored here before each job; DATA/ RESULTS/ too
+  env_dir: "/home/spectra/Desktop/SpectraBreast-Full"  # model envs (.venv-*, Setup_env.sh) + mast3r/ pow3r/ clones
+  sync_code: true
+  hf_offline: true                   # no internet on simba: weights from its HF cache only
+  wait: true
+  poll_s: 10
+  pull_results: true
+  detach_pull: true
+  pull_patterns:                     # relative to RESULTS/<dd-mm-yyyy>/<sample>/<model>/
+    - "registration/*.xlsx"
+    - "registration/*.rrd"
+    - "registration/*.rbl"
+    - "validation/vision/*"
+    - "validation/registration/*"
+    - "validation/timing/*"
+    - "vision/rerun/*.rrd"
+
+
+# =============================================================================
+# MUFASA (BioHPC cluster, SLURM) — DEPRECATED, replaced by simba
 # =============================================================================
 # enabled: true  → `spectra vision`, `spectra registration` and the vision /
 #                  registration stages of `spectra full` do NOT run on this PC:
@@ -97,8 +131,8 @@ stages: #["acquisition", "vision"]
 #   <repo_dir>/RESULTS/<dd-mm-yyyy>/<sample>/<model>/{vision,registration,validation,_job}/
 # Only pull_patterns come back here (RESULTS/<dd-mm-yyyy>/<sample>/<model>/).
 # Needs: this PC on the Polimi LAN/VPN, an SSH key on Mufasa, `paramiko`.
-mufasa:
-  enabled: true
+mufasa:                              # DEPRECATED: replaced by simba (above)
+  enabled: false
   host: "10.79.23.96"                # Mufasa login server
   port: 22
   user: "lpassoni"
@@ -154,8 +188,8 @@ acquisition:
     ip: "192.168.58.2"
     tool: 0            # 0 = flangia nuda (la hand-eye e' riferita alla flangia)
     user: 0
-    vel: 60           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
-    dwell_s: 2       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
+    vel: 50           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
+    dwell_s: 1.0       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
                        # confermato la posa centrata (riduce il motion blur)
     pointing_gate_deg: 15   # se alla 1a posa l'asse ottico e' oltre X deg dal
                             # centroide -> ABORT (catena non corretta)
@@ -314,7 +348,7 @@ acquisition:
   # placed with the camera hand-eye. The camera of the mount must be
   # acquisition.camera.type; a mount without camera (probe) cannot acquire photos.
   end_effector:
-    mount: gc1020c       # gc1020c | probe | gc1020c+probe | realsense | realsense+probe
+    mount: gc1020c+probe       # gc1020c | probe | gc1020c+probe | realsense | realsense+probe
     stl_dir: STLcomponenti     # relative to data_root (DATA/STLcomponenti)
     # CAD assembly frame -> robot flange (controller tool 0: origin at the centre of
     # the flange face, Z out of the robot). In CAD coordinates: the flange centre on
@@ -323,7 +357,7 @@ acquisition:
     cad_to_flange:
       origin_mm: [465.05, 63.68, 285.31]
       z_axis: [0, 0, 1]
-      x_axis: [-1, 0, 0]       # from the GC1020C hand-eye (lens axis within 1 mm); [1, 0, 0] put the camera 120 mm off
+      x_axis: [0, -1, 0]       # from the GC1020C hand-eye of 2026-12 (lens axis within 3 mm); was [-1, 0, 0] for the previous hand-eye
     margin_mm: 3.0             # meshes closer than this to a link = collision (0 = contact only)
     ignore_links: [wrist3_link]   # the flange the connector is bolted to
     probe_tip_cad_mm: [385.8, 57.3, 469.1]          # tip of Probe.stl (CAD) -> Rerun tip frame

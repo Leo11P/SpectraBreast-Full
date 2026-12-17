@@ -489,6 +489,8 @@ class PipelineViz:
                 viz._log_joint_transforms(self.urdf_tree, q)
                 if self.col_model is not None and viz.SHOW_CAMERA_FRAME:
                     viz._log_camera_frame(self.col_model, q)
+                if self.col_model is not None:
+                    viz._log_tool(self.col_model)
                 if self.col_model is not None and viz.SHOW_COLLISION_BOXES:
                     viz._log_collision_boxes(self.col_model, q)
                 fk = forward_kin(q)
@@ -619,6 +621,8 @@ class PipelineViz:
                             if (self.col_model is not None and self.viz.SHOW_CAMERA_FRAME
                                     and not viewer_owns):
                                 self.viz._log_camera_frame(self.col_model, joints)
+                            if self.col_model is not None:
+                                self.viz._log_tool(self.col_model)
                             if self.col_model is not None and self.viz.SHOW_COLLISION_BOXES:
                                 self.viz._log_collision_boxes(self.col_model, joints)
                             fixed_logged = True

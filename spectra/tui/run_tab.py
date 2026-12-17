@@ -416,7 +416,7 @@ class RunTab(Horizontal):
         if f.path == "vision.backend":
             self.build_params()                 # its variant / advanced rows change
         if f.path in ("sample_name", "vision.backend", "results_date", "mufasa.enabled",
-                      "stages") or f.path.startswith("vision.") and f.path.count(".") == 2:
+                      "simba.enabled", "stages") or f.path.startswith("vision.") and f.path.count(".") == 2:
             self.refresh_list()
         self.refresh_param_state()
         self.update_cmdline()

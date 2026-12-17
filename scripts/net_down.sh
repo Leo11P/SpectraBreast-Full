@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Undo scripts/net_up.sh: remove the robot alias (and the camera alias if it added
+# Undo scripts/net_up.sh: remove the robot + simba aliases (and the camera alias if it added
 # one) and restore kern.ipc.maxsockbuf.
 # Safe to run any number of times. Usage: sudo scripts/net_down.sh
 # Ubuntu / other Linux: same job, other tools (NetworkManager or iproute2)
@@ -13,15 +13,18 @@ _NET_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/net.local.env"
 set -uo pipefail
 
 ROBOT_ALIAS="${ROBOT_ALIAS:-192.168.58.50}"
+SIMBA_ALIAS="${SIMBA_ALIAS:-192.168.50.2}"
 STATE=/tmp/spectra_net_state
 
 [[ $EUID -eq 0 ]] || { echo "run with sudo:  sudo $0"; exit 1; }
 
-# remove the alias from whichever interface has it
-for i in $(ifconfig -l); do
-    if ifconfig "$i" 2>/dev/null | grep -q "inet $ROBOT_ALIAS "; then
-        ifconfig "$i" -alias "$ROBOT_ALIAS" && echo "removed $ROBOT_ALIAS from $i"
-    fi
+# remove the aliases from whichever interface has them
+for a in "$ROBOT_ALIAS" "$SIMBA_ALIAS"; do
+    for i in $(ifconfig -l); do
+        if ifconfig "$i" 2>/dev/null | grep -q "inet $a "; then
+            ifconfig "$i" -alias "$a" && echo "removed $a from $i"
+        fi
+    done
 done
 
 if [[ -f "$STATE" ]]; then

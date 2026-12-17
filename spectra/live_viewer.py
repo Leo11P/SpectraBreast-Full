@@ -2,7 +2,8 @@
 
 3D: the FR5 URDF following the real joints, an aqua-green plane at the robot
 base, the flange camera (hand-eye) with its frustum and the live image inside
-it. 2D: the live camera feed. Read-only: it never moves the robot.
+it, the end-effector CAD (acquisition.end_effector: probe + flange + camera
+STL) with the probe tip. 2D: the live camera feed. Read-only: it never moves the robot.
 
 Robot and camera are optional and reconnect by themselves: the viewer starts
 with whatever is reachable and picks up the rest when it comes back. It holds
@@ -176,6 +177,9 @@ class LiveViewer:
             self.aruco = None
         self.T_off = None                 # wrist3_link -> flange (measured on the controller)
         self._log_camera_frame()
+        self.viz = rerun_viz
+        self.tool = self._load_tool()     # end-effector STL + probe tip, always drawn
+        self._log_tool()
 
     # ------------------------------------------------------------------ util
     def status(self, msg: str, level="INFO") -> None:
@@ -198,6 +202,35 @@ class LiveViewer:
                           camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=self.hub.CAM_FRUSTUM_M,
                           color=[255, 60, 60, 255], parent_frame="camera_optical",
                           child_frame="camera_image"))
+
+    def _load_tool(self):
+        """(meshes, tip) of acquisition.end_effector in the flange frame (m),
+        None when the section is missing or the STL cannot be read."""
+        try:
+            import end_effector
+            spec = end_effector.from_cfg(self.cfg)
+            if spec is None:
+                return None
+            if "_loaded" not in spec:
+                spec["_loaded"] = end_effector.load_bodies(spec)
+            meshes = [(b["name"], b["vertices_m"], b["faces"]) for b in spec["_loaded"]
+                      if b["kind"] == "mesh"]
+            tip = spec.get("probe_tip_flange_mm")
+            tip = None if tip is None else np.asarray(tip, float) / 1000.0
+            log(end_effector.describe(spec))
+            return meshes, tip
+        except (SystemExit, Exception) as e:
+            log(f"end effector not drawn ({e})")
+            return None
+
+    def _log_tool(self) -> None:
+        """End-effector meshes + probe tip on the flange (world/tool, static)."""
+        if self.tool is None:
+            return
+        try:
+            self.viz.log_tool(self.T_off if self.T_off is not None else np.eye(4), *self.tool)
+        except Exception as e:
+            log(f"end effector not drawn ({e})")
 
     # ----------------------------------------------------------------- robot
     def robot_loop(self) -> None:
@@ -226,6 +259,7 @@ class LiveViewer:
                     Tc[:3, 3] = np.asarray(p[:3], float) / 1000.0
                     self.T_off = np.linalg.inv(model.fk(np.deg2rad(q0))["wrist3_link"]) @ Tc
                     self._log_camera_frame()
+                    self._log_tool()
                 self.status(f"robot {self.rip} connected")
                 self.st.update(robot="streaming", robot_msg="")
                 last_q, t_change, t_sent = None, time.time(), 0.0

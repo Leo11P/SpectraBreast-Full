@@ -43,12 +43,17 @@ def readiness(raw: dict) -> str:
     n = results.sample_images(data, sample)
     add(n > 0, f"sample `{sample}` acquired ({n} images)", "Run → Acquisition")
     mu = raw.get("mufasa") or {}
-    if mu.get("enabled"):
+    if (raw.get("simba") or {}).get("enabled"):
+        from .. import simba
+        r = simba.probe(raw.get("simba"), timeout=0.8)
+        add(bool(r.host), f"simba reachable ({r.via or r.msg})",
+            "NetSet (laptop alias 192.168.50.2) · simba powered on · cable")
+    elif mu.get("enabled"):
         key = mu.get("ssh_key_path")
         add(bool(key) and Path(os.path.expanduser(str(key))).exists(),
             f"Mufasa SSH key `{key}`", "Setup → set mufasa.ssh_key_path (YAML) to a key on THIS laptop")
     else:
-        add(False, "vision / registration on this PC need a CUDA GPU", "Setup → Mufasa on")
+        add(False, "vision / registration on this PC need a CUDA GPU", "Setup → Run on simba")
     return ("## 0. Readiness of this PC (live)\n\n| | check | fix |\n|---|---|---|\n"
             + "\n".join(rows) + "\n\nRun **4 Tests → Offline** for the full list.\n\n---\n\n")
 

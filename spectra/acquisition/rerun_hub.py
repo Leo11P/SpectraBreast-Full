@@ -16,6 +16,7 @@ Entity layout shared by everyone (all under /world, metres, base_link frame):
   world/transforms     joint angles          world/camera       hand-eye + pinhole
   world/camera/image   live image (scaled)   world/camera/image/aruco  detections
   world/aruco          markers in 3D         world/acq/...      acquisition only
+  world/tool/...       end-effector STL + probe tip (always shown; world/collision = boxes, acq only)
   captures/last        last saved photo      status             text log
 """
 from __future__ import annotations

@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
 # =============================================================================
-#  remote.py  —  run vision / registration on Mufasa (SLURM) from this PC
+#  remote.py  —  run vision / registration on simba or Mufasa from this PC
 # -----------------------------------------------------------------------------
+#  Two targets, same flow (upload inputs, run, download pull_patterns):
+#    simba   (`simba.enabled: true`)  GPU workstation on the cell switch. No
+#            SLURM: the job is a detached process started over SSH, one at a
+#            time (flock on ~/.cache/spectra_jobs/gpu.lock = the queue). simba
+#            has no internet, so this PC's spectra/ package is mirrored to
+#            simba.repo_dir before every job, and the job runs with the
+#            model environments of simba.env_dir (.venv-* + mast3r/ pow3r/
+#            clones, built there by Setup_env.sh) — `uv` is not called.
+#    Mufasa  (`mufasa.enabled: true`, DEPRECATED) SLURM cluster, as below.
+#  The rest of this header describes the Mufasa flow; simba differs only where said.
 #  Used by the CLI when the config has `mufasa.enabled: true`:
 #      spectra full           acquisition here, then vision + registration on Mufasa
 #      spectra vision         vision on Mufasa
@@ -92,6 +102,16 @@ DEFAULTS = {
                       "validation/vision/*", "validation/registration/*", "validation/timing/*",
                       "vision/rerun/*.rrd"],
 }
+SIMBA_DEFAULTS = {
+    "hosts": ["192.168.50.1", "simba.local"], "tailscale_host": None,
+    "user": "spectra", "repo_dir": "/home/spectra/SpectraBreast-run",
+    "env_dir": "/home/spectra/Desktop/SpectraBreast-Full",
+    "sync_code": True, "hf_offline": True, "poll_s": 10,
+}
+# Synced to simba with the code (sync_code): the package and what it reads at run time
+CODE_SYNC = (("spectra", None, True), (".", ("pyproject.toml",), False))
+JOBS_DIR = ".cache/spectra_jobs"           # on simba, under $HOME: <jobid>.{pid,state,times}
+TARGET, SECTION = "Mufasa", "mufasa"       # set by load_settings()
 # Always downloaded with the stages' results: the timing of the run (spectra/timing.py).
 ALWAYS_PULL = ("validation/timing/*",)
 
@@ -111,6 +131,21 @@ def _timing():
     spec = importlib.util.spec_from_file_location(
         "spectra_timing", os.path.join(os.path.dirname(ROOT), "timing.py"))
     mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _simba():
+    """spectra/simba.py (route probe), loaded by path (this script runs standalone)."""
+    import importlib.util
+
+    name = "spectra_simba"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(os.path.dirname(ROOT), "simba.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod          # dataclasses look the module up there
     spec.loader.exec_module(mod)
     return mod
 
@@ -147,6 +182,13 @@ def backend_env(full):
 def check_remote_env(sftp, r, full):
     """Fail early (before uploading) if the model's environment is not on Mufasa."""
     spec, venv, _ = backend_env(full)
+    if r.get("kind") == "direct":
+        py = posixpath.join(r["env_dir"], venv, "bin", "python")
+        if not r_isfile(sftp, py) and not _r_exists(sftp, py):
+            raise SystemExit(f"[remote] {py} (environment of vision.backend {spec.name}) not "
+                             f"found on simba: build it there with `bash Setup_env.sh "
+                             f"{spec.name}` in {r['env_dir']} (needs internet)")
+        return
     if not r_isfile(sftp, posixpath.join(r["repo_dir"], venv, "pyvenv.cfg")):
         raise SystemExit(f"[remote] {r['repo_dir']}/{venv} (environment of vision.backend "
                          f"{spec.name}) not found on Mufasa: run `bash Setup_env.sh {spec.name}` "
@@ -177,14 +219,29 @@ def load_settings(config_path, overrides=None):
     if "remote" in (full.get("acquisition") or {}):
         raise SystemExit("[remote] acquisition.remote has moved to the top-level "
                          f"`mufasa:` section: update {config_path}")
+    global TARGET, SECTION
+    sb, mu = full.get("simba") or {}, full.get("mufasa") or {}
+    if sb.get("enabled") and mu.get("enabled"):
+        raise SystemExit(f"[remote] simba.enabled and mufasa.enabled are both true in "
+                         f"{config_path}: pick one")
     r = dict(DEFAULTS)
-    r.update(full.get("mufasa") or {})
-    if not r["enabled"]:
-        raise SystemExit(f"[remote] mufasa.enabled is false in {config_path}: "
-                         "nothing is sent to Mufasa")
-    missing = [k for k in ("host", "user", "repo_dir") if not r.get(k)]
+    if sb.get("enabled"):
+        TARGET, SECTION = "simba", "simba"
+        r.update(SIMBA_DEFAULTS)
+        r.update(sb)
+        r["kind"] = "direct"
+        r["host"] = None                  # resolved at connect(): LAN, mDNS, tailscale
+    elif mu.get("enabled"):
+        TARGET, SECTION = "Mufasa", "mufasa"
+        r.update(mu)
+        r["kind"] = "slurm"
+    else:
+        raise SystemExit(f"[remote] simba.enabled and mufasa.enabled are false in "
+                         f"{config_path}: nothing is sent anywhere")
+    need = ("user", "repo_dir") + (("host",) if r["kind"] == "slurm" else ("env_dir",))
+    missing = [k for k in need if not r.get(k)]
     if missing:
-        raise SystemExit(f"[remote] mufasa.{missing} missing in {config_path}")
+        raise SystemExit(f"[remote] {SECTION}.{missing} missing in {config_path}")
     sample = full.get("sample_name")
     if not sample:
         raise SystemExit("[remote] sample_name missing (config or --sample)")
@@ -227,7 +284,7 @@ def check_portable(full):
             ("hsi_hdr", "mesh", "aruco_json", "liveview_png", "output_dir")
             if (reg.get("paths") or {}).get(k)]
     if bad:
-        raise SystemExit(f"[remote] {bad} set by hand: on Mufasa every path is derived "
+        raise SystemExit(f"[remote] {bad} set by hand: on {TARGET} every path is derived "
                          "from sample_name. Set them back to null (or mufasa.enabled: false).")
 
 
@@ -277,13 +334,21 @@ def connect(r):
         raise SystemExit("[remote] missing dependency: pip install paramiko") from None
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if r.get("kind") == "direct":
+        route = _simba().probe(r)
+        if not route.host:
+            raise SystemExit(f"[remote] simba not reachable: {route.msg}")
+        r["host"] = route.host
+        print(f"[remote] simba via {route.via} ({route.host})")
     kw = dict(hostname=r["host"], port=int(r["port"]), username=r["user"],
               timeout=30, look_for_keys=False, allow_agent=False)
     if r.get("ssh_key_path"):
         key = os.path.expanduser(str(r["ssh_key_path"]))
         if not os.path.isfile(key):
-            raise SystemExit(f"[remote] SSH key {key} not found (mufasa.ssh_key_path)")
+            raise SystemExit(f"[remote] SSH key {key} not found ({SECTION}.ssh_key_path)")
         kw["key_filename"] = key
+    elif r.get("kind") == "direct":       # ~/.ssh/id_* and the agent, like `ssh simba`
+        kw.update(look_for_keys=True, allow_agent=True)
     else:
         kw["password"] = getpass.getpass(f"Password for {r['user']}@{r['host']}: ")
     print(f"[remote] connecting to {r['user']}@{r['host']} ...")
@@ -291,7 +356,8 @@ def connect(r):
         client.connect(**kw)
     except Exception as e:
         raise SystemExit(f"[remote] cannot connect to {r['host']}: {e} "
-                         "(Polimi LAN/VPN on? key authorised on Mufasa?)") from None
+                         + ("(cable / switch? key authorised on simba?)" if r.get("kind") == "direct"
+                            else "(Polimi LAN/VPN on? key authorised on Mufasa?)")) from None
     return client
 
 
@@ -301,9 +367,10 @@ def run_cmd(client, r, command):
     shells skip most of ~/.bashrc, and sbatch copies the caller's environment
     into the job: without -i the job missed env vars set there (this caused
     `ModuleNotFoundError: mast3r` in the past)."""
-    dirs = r.get("slurm_bin_dirs") or []
+    dirs = [] if r.get("kind") == "direct" else (r.get("slurm_bin_dirs") or [])
     prefix = f"export PATH={':'.join(dirs)}:$PATH && " if dirs else ""
-    _, stdout, stderr = client.exec_command(f"bash -ilc {shlex.quote(prefix + command)}")
+    shell = "bash -lc" if r.get("kind") == "direct" else "bash -ilc"
+    _, stdout, stderr = client.exec_command(f"{shell} {shlex.quote(prefix + command)}")
     out = stdout.read().decode("utf-8", "replace")
     err = stderr.read().decode("utf-8", "replace")
     return stdout.channel.recv_exit_status(), out.strip(), err.strip()
@@ -311,16 +378,26 @@ def run_cmd(client, r, command):
 
 def check_remote_repo(sftp, r):
     """Fail early (before uploading) if mufasa.repo_dir is wrong."""
+    if r.get("kind") == "direct" and r.get("sync_code", True):
+        return                            # sync_code() creates / refreshes it
     path = posixpath.join(r["repo_dir"], "pyproject.toml")
     try:
         sftp.stat(path)
     except FileNotFoundError:
-        raise SystemExit(f"[remote] {path} not found on Mufasa: check mufasa.repo_dir") from None
+        raise SystemExit(f"[remote] {path} not found on {TARGET}: check mufasa.repo_dir") from None
 
 
 def r_isfile(sftp, path):
     try:
         return stat.S_ISREG(sftp.stat(path).st_mode)
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def _r_exists(sftp, path):
+    try:
+        sftp.stat(path)                   # follows symlinks (venv python is one)
+        return True
     except (FileNotFoundError, OSError):
         return False
 
@@ -342,7 +419,7 @@ def sftp_makedirs(sftp, remote_dir):
             sftp.mkdir(cur)
 
 
-def local_files(local_dir, only=None):
+def local_files(local_dir, only=None, skip=()):
     """{relative posix path: (absolute path, size, mtime)}."""
     out = {}
     if only is not None:
@@ -350,7 +427,8 @@ def local_files(local_dir, only=None):
     else:
         names = []
         for base, dirs, files in os.walk(local_dir):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_UPLOAD)
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_UPLOAD and d not in skip)
+            files = [f for f in files if not f.endswith((".pyc", ".DS_Store"))]
             names += [os.path.relpath(os.path.join(base, f), local_dir) for f in sorted(files)]
     for rel in names:
         full = os.path.join(local_dir, rel)
@@ -359,7 +437,7 @@ def local_files(local_dir, only=None):
     return out
 
 
-def remote_files(sftp, remote_dir, rel=""):
+def remote_files(sftp, remote_dir, rel="", skip=()):
     """{relative posix path: (size, mtime)} under remote_dir (empty if missing)."""
     out = {}
     try:
@@ -369,8 +447,8 @@ def remote_files(sftp, remote_dir, rel=""):
     for e in entries:
         sub = posixpath.join(rel, e.filename) if rel else e.filename
         if stat.S_ISDIR(e.st_mode):
-            if e.filename not in SKIP_UPLOAD:
-                out.update(remote_files(sftp, remote_dir, sub))
+            if e.filename not in SKIP_UPLOAD and e.filename not in skip:
+                out.update(remote_files(sftp, remote_dir, sub, skip))
         else:
             out[sub] = (e.st_size, int(e.st_mtime))
     return out
@@ -398,7 +476,8 @@ def remote_sha256(client, r, remote_dir, names):
     return res
 
 
-def sync_dir(sftp, local_dir, remote_dir, only=None, mirror=False, dry_run=False, hasher=None):
+def sync_dir(sftp, local_dir, remote_dir, only=None, mirror=False, dry_run=False, hasher=None,
+             skip=()):
     """Make remote_dir hold this PC's files, uploading only what is needed.
 
     Same size and mtime = already there (like rsync). Same size but another
@@ -407,8 +486,8 @@ def sync_dir(sftp, local_dir, remote_dir, only=None, mirror=False, dry_run=False
     the local mtime, so the next check is instant. With `mirror`, remote files
     that are not on this PC are deleted. Returns a dict of relative paths:
     missing / changed (uploaded), same, by_checksum (subset of same), removed."""
-    loc = local_files(local_dir, only)
-    rem = remote_files(sftp, remote_dir)
+    loc = local_files(local_dir, only, skip)
+    rem = remote_files(sftp, remote_dir, skip=skip)
     if only is not None:
         rem = {n: v for n, v in rem.items() if n in loc}
     missing = [n for n in loc if n not in rem]
@@ -461,6 +540,13 @@ def pull_selected(sftp, remote_base, local_base, patterns):
 
 
 def job_state(client, r, jobid):
+    if r.get("kind") == "direct":
+        # state file written by the job; RUNNING/PENDING with a dead pid = it died
+        _, out, _ = run_cmd(client, r, f"cd ~/{JOBS_DIR} && s=$(cat {jobid}.state 2>/dev/null"
+                            f" || echo UNKNOWN) && if [ \"$s\" = RUNNING ] || [ \"$s\" = PENDING ];"
+                            f" then kill -0 $(cat {jobid}.pid) 2>/dev/null || s=NODE_FAIL; fi;"
+                            f" echo $s")
+        return (out.splitlines() or ["UNKNOWN"])[-1].strip()
     _, out, _ = run_cmd(client, r, f"squeue -j {jobid} -h -o %T")
     if out:
         return out.splitlines()[0].strip()
@@ -476,7 +562,7 @@ def plan_run(sftp, full, sample, paths, stages, date):
     Returns (stages, [(label, local_dir, remote_dir, only_these_files|None, mirror)])."""
     stages = [s for s in COMPUTE_STAGES if s in stages]   # acquisition never runs there
     if not stages:
-        raise SystemExit("[remote] nothing to run on Mufasa: stages must include "
+        raise SystemExit(f"[remote] nothing to run on {TARGET}: stages must include "
                          "vision, registration and/or validation")
     syncs = []
     r_vis = posixpath.join(paths["r_data"], "input_vision", sample)
@@ -485,10 +571,10 @@ def plan_run(sftp, full, sample, paths, stages, date):
         if os.path.isdir(paths["vision"]):
             syncs.append(("input_vision", paths["vision"], r_vis, None, True))
         elif r_listdir(sftp, r_vis):
-            print(f"[remote] {paths['vision']} not on this PC: using the copy on Mufasa ({r_vis})")
+            print(f"[remote] {paths['vision']} not on this PC: using the copy on {TARGET} ({r_vis})")
         else:
             raise SystemExit(f"[remote] input_vision/{sample} is neither on this PC nor on "
-                             "Mufasa: nothing to reconstruct")
+                             f"{TARGET}: nothing to reconstruct")
     if "registration" in stages:
         if (full.get("registration") or {}).get("mode") == "batch":
             raise SystemExit("[remote] registration.mode=batch scans every sample and is not "
@@ -497,14 +583,14 @@ def plan_run(sftp, full, sample, paths, stages, date):
         if all(os.path.isfile(os.path.join(paths["registration"], n)) for n in need):
             syncs.append(("input_registration", paths["registration"], r_reg, None, False))
         elif all(r_isfile(sftp, posixpath.join(r_reg, n)) for n in need):
-            print(f"[remote] {need} not on this PC: using the copy on Mufasa ({r_reg})")
+            print(f"[remote] {need} not on this PC: using the copy on {TARGET} ({r_reg})")
         elif "vision" in stages:
-            print(f"[remote] {need} neither on this PC nor on Mufasa: running VISION only "
+            print(f"[remote] {need} neither on this PC nor on {TARGET}: running VISION only "
                   "(registration needs the HSI cube)")
             stages.remove("registration")
         else:
             raise SystemExit(f"[remote] registration needs input_registration/{sample}/{need}, "
-                             "neither on this PC nor on Mufasa")
+                             f"neither on this PC nor on {TARGET}")
     if "validation" in stages and "registration" not in stages:
         # The registration validation (phase 2) reads the HSI cube: sent when it is
         # here; without it on Mufasa that modality is skipped, not an error.
@@ -532,10 +618,10 @@ def plan_run(sftp, full, sample, paths, stages, date):
                           vision_files(full, stages), False))
         elif r_day:
             print(f"[remote] {' + '.join(s for s in stages if s != 'vision')} uses the "
-                  f"vision run on Mufasa: {rem[r_day]}")
+                  f"vision run on {TARGET}: {rem[r_day]}")
         else:
             raise SystemExit(f"[remote] no vision run of {sample} with model {model} "
-                             f"on this PC or on Mufasa "
+                             f"on this PC or on {TARGET} "
                              f"(needs {list(VISION_REQUIRED)}): run `spectra vision` first")
     return stages, syncs
 
@@ -546,10 +632,10 @@ def validation_sync(sftp, paths):
     if os.path.isdir(paths["validation"]):
         return [("validation data", paths["validation"], r_val, None, False)]
     if r_listdir(sftp, r_val):
-        print(f"[remote] {paths['validation']} not on this PC: using the copy on Mufasa ({r_val})")
+        print(f"[remote] {paths['validation']} not on this PC: using the copy on {TARGET} ({r_val})")
         return []
     raise SystemExit(f"[remote] {paths['validation']} (marker table + STL) is neither "
-                     "on this PC nor on Mufasa")
+                     f"on this PC nor on {TARGET}")
 
 
 def pull_validation_all(sftp, r_results, local_results, date):
@@ -574,7 +660,7 @@ def pull_validation_all(sftp, r_results, local_results, date):
 def render_run_config(full, sample, paths, stages, marker_mm, date):
     """Local config (+ CLI overrides) with only the run-specific fields changed."""
     cfg = copy.deepcopy(full)
-    for section in ("acquisition", "mufasa", "calibration"):   # robot PC only
+    for section in ("acquisition", "mufasa", "simba", "calibration"):   # robot PC only
         cfg.pop(section, None)
     # This file is the run's default config on Mufasa (SPECTRA_DEFAULT_CONFIG),
     # so it carries the marker edge used locally (from configs/default.yaml).
@@ -629,6 +715,69 @@ echo "Finished: $(date)"
 """
 
 
+def build_direct_script(r, job_dir, run_config, jobid, extra_args=(), command="full",
+                        venv=".venv"):
+    """simba: bash script run detached (nohup setsid). Waits for the GPU lock
+    (one job at a time), writes <jobid>.state / .times for job_state()."""
+    q = shlex.quote
+    extra = "".join(f" {q(a)}" for a in extra_args)
+    jd = f"$HOME/{JOBS_DIR}"
+    py = posixpath.join(r["env_dir"], venv, "bin", "python")
+    offline = "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1\n" if r.get("hf_offline", True) else ""
+    return f"""#!/bin/bash
+# spectra job {jobid} on simba (spectra/acquisition/remote.py)
+J={jobid}
+JD="{jd}"
+mkdir -p "$JD"
+echo $$ > "$JD/$J.pid"
+echo PENDING > "$JD/$J.state"
+T_SUB=$(date +%s)
+fin() {{ rc=$?; [ $rc -eq 0 ] && s=COMPLETED || s=FAILED
+         [ -f "$JD/$J.cancel" ] && s=CANCELLED
+         echo $s > "$JD/$J.state"; echo "$T_SUB ${{T_START:-$T_SUB}} $(date +%s)" > "$JD/$J.times"
+         rm -rf "${{TMPDIR:-/nonexistent}}"; echo "Finished: $(date) ($s)"; }}
+trap fin EXIT
+exec 9>"$JD/gpu.lock"
+echo "waiting for the GPU lock ($(date))"
+flock 9
+T_START=$(date +%s)
+echo RUNNING > "$JD/$J.state"
+echo "Host: $(hostname)   job: $J   Start: $(date)"
+nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader || true
+cd {q(r['repo_dir'])}
+export HF_HOME="$HOME/.cache/huggingface" TORCH_HOME="$HOME/.cache/torch"
+export TMPDIR="$HOME/.cache/tmp/spectra_$J"; mkdir -p "$TMPDIR"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# this PC's code (synced) before the env's own copy. Only the package is put on
+# the path (.pkg/spectra -> ../spectra), and -P keeps the cwd off it: the repo
+# root holds the mast3r/ clone, which would shadow the real `mast3r` package.
+{offline}export PYTHONPATH={q(posixpath.join(r['repo_dir'], '.pkg'))}
+export SPECTRA_DEFAULT_CONFIG={q(run_config)}
+{q(py)} -P -m spectra {command} --config {q(run_config)}{extra}
+"""
+
+
+def sync_code(sftp, client, r, dry_run=False):
+    """simba has no internet / git remote: mirror this PC's code into repo_dir
+    (size + mtime, like rsync) and link the model clones of env_dir."""
+    rd = r["repo_dir"]
+    n_up = 0
+    for rel, only, mirror in CODE_SYNC:
+        ldir = os.path.join(REPO_ROOT, rel)
+        st = sync_dir(sftp, ldir, posixpath.normpath(posixpath.join(rd, rel)), only, mirror,
+                      dry_run, hasher=lambda d, names: remote_sha256(client, r, d, names),
+                      skip=("__pycache__",))
+        n_up += len(st["missing"]) + len(st["changed"])
+    if not dry_run:
+        links = " && ".join(f"ln -sfn {shlex.quote(posixpath.join(r['env_dir'], m))} "
+                            f"{shlex.quote(posixpath.join(rd, m))}"
+                            for m in ("mast3r", "pow3r"))
+        pkg = posixpath.join(rd, ".pkg")
+        run_cmd(client, r, f"mkdir -p {shlex.quote(pkg)} && {links} && "
+                           f"ln -sfn ../spectra {shlex.quote(posixpath.join(pkg, 'spectra'))}")
+    print(f"[remote] code -> simba:{rd}: {'would upload' if dry_run else 'uploaded'} {n_up} files")
+
+
 # --------------------------------------------------------------------------- #
 # Entry points
 # --------------------------------------------------------------------------- #
@@ -641,9 +790,11 @@ def preflight(config_path=DEFAULT_CONFIG, overrides=None):
         sftp = client.open_sftp()
         check_remote_repo(sftp, r)
         check_remote_env(sftp, r, full)
+        if r.get("kind") == "direct":
+            check_gpu(client, r)
     finally:
         client.close()
-    print(f"[remote] Mufasa reachable, repo found in {r['repo_dir']}")
+    print(f"[remote] {TARGET} reachable, repo found in {r['repo_dir']}")
 
 
 def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
@@ -691,14 +842,16 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
         sftp = client.open_sftp()
         check_remote_repo(sftp, r)                        # before uploading anything
         check_remote_env(sftp, r, full)
+        if r.get("kind") == "direct" and r.get("sync_code", True):
+            sync_code(sftp, client, r, dry_run)
         lap("connect + checks")
         if validate_all:
             stages, syncs = ["validation"], validation_sync(sftp, paths)
-            print(f"[remote] validate --all on Mufasa (every case with a vision run of "
+            print(f"[remote] validate --all on {TARGET} (every case with a vision run of "
                   f"{model} there) -> {paths['r_results']}/{date}/<sample>/{model}/validation/")
         else:
             stages, syncs = plan_run(sftp, full, sample, paths, list(stages), date)
-            print(f"[remote] sample {sample}: {' + '.join(stages)} on Mufasa -> {r_sample}")
+            print(f"[remote] sample {sample}: {' + '.join(stages)} on {TARGET} -> {r_sample}")
         for label, ldir, rdir, only, mirror in syncs:
             s = sync_dir(sftp, ldir, rdir, only, mirror, dry_run,
                          hasher=lambda d, names: remote_sha256(client, r, d, names))
@@ -706,7 +859,7 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
             print(f"[remote] {label}: {'would upload' if dry_run else 'uploaded'} {len(up)}"
                   + (f" ({len(s['missing'])} missing, {len(s['changed'])} different"
                      f"{', e.g. ' + str(up[:3]) if up else ''})" if up else "")
-                  + f", already on Mufasa {len(s['same'])}"
+                  + f", already on {TARGET} {len(s['same'])}"
                   + (f" ({len(s['by_checksum'])} matched by checksum)" if s["by_checksum"] else "")
                   + (f", {'would remove' if dry_run else 'removed'} {len(gone)} stale "
                      f"{gone[:5]}{' ...' if len(gone) > 5 else ''}" if gone else "")
@@ -724,37 +877,52 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
             code, out, err = run_cmd(client, r, f"cd {shlex.quote(r_vis)} && "
                                                 "sha256sum -c --quiet SHA256SUMS")
             if code != 0:
-                raise SystemExit(f"[remote] checksum mismatch on Mufasa ({r_vis}):\n{out or err}")
-            print("[remote] input_vision verified on Mufasa (SHA256SUMS)")
+                raise SystemExit(f"[remote] checksum mismatch on {TARGET} ({r_vis}):\n{out or err}")
+            print(f"[remote] input_vision verified on {TARGET} (SHA256SUMS)")
         elif "vision" in stages:
             print("[remote] warning: no SHA256SUMS, images/poses not checksum-verified")
-        lap("checksum verification on Mufasa")
+        lap(f"checksum verification on {TARGET}")
 
         sftp_makedirs(sftp, job_dir)
         run_config = posixpath.join(job_dir, "run_config.yaml")
         with sftp.open(run_config, "w") as fh:
             fh.write(run_config_text)
-        job = posixpath.join(job_dir, "job.slurm")
         # RESULTS/ on Mufasa is shared between jobs: vision must not be skipped
         # because an earlier job already wrote this date's vision run
         args = list(extra_args) + (["--force-vision"] if "vision" in stages else [])
-        with sftp.open(job, "w") as fh:
-            _, venv, uv_extras = backend_env(full)
-            fh.write(build_job_script(r, job_dir, run_config,
-                                      ["--all"] if validate_all else args,
-                                      command="validate" if validate_all else "full",
-                                      venv=venv, uv_extras=uv_extras))
-
-        code, out, err = run_cmd(client, r, f"cd {shlex.quote(job_dir)} && sbatch job.slurm")
-        jobid = out.split()[-1] if code == 0 and out else ""
-        if not jobid.isdigit():
-            raise SystemExit(f"[remote] sbatch failed:\n{err or out}")
-        _phase("mufasa", f"job {jobid} submitted", sub="submitted", jobid=jobid)
-        print(f"[remote] submitted job {jobid} (qos {r['qos']}). "
-              f"Log on Mufasa: {job_dir}/slurm-{jobid}.out")
-        lap("job script + sbatch")
+        _, venv, uv_extras = backend_env(full)
+        job_args = ["--all"] if validate_all else args
+        command = "validate" if validate_all else "full"
+        if r.get("kind") == "direct":
+            jobid = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid() % 1000:03d}"
+            job = posixpath.join(job_dir, f"job-{jobid}.sh")
+            with sftp.open(job, "w") as fh:
+                fh.write(build_direct_script(r, job_dir, run_config, jobid, job_args,
+                                             command, venv))
+            log = log_path(r, job_dir, jobid)
+            code, out, err = run_cmd(client, r, f"mkdir -p ~/{JOBS_DIR} && cd {shlex.quote(job_dir)}"
+                                     f" && nohup setsid bash {shlex.quote(job)} > {shlex.quote(log)}"
+                                     f" 2>&1 < /dev/null & sleep 1; cat ~/{JOBS_DIR}/{jobid}.pid")
+            if not out.strip().splitlines() or not out.strip().splitlines()[-1].isdigit():
+                raise SystemExit(f"[remote] job start failed on simba:\n{err or out}")
+            _phase("mufasa", f"job {jobid} started on simba", sub="submitted", jobid=jobid)
+            print(f"[remote] started job {jobid} on simba. Log there: {log}")
+            lap("job script + start")
+        else:
+            job = posixpath.join(job_dir, "job.slurm")
+            with sftp.open(job, "w") as fh:
+                fh.write(build_job_script(r, job_dir, run_config, job_args,
+                                          command=command, venv=venv, uv_extras=uv_extras))
+            code, out, err = run_cmd(client, r, f"cd {shlex.quote(job_dir)} && sbatch job.slurm")
+            jobid = out.split()[-1] if code == 0 and out else ""
+            if not jobid.isdigit():
+                raise SystemExit(f"[remote] sbatch failed:\n{err or out}")
+            _phase("mufasa", f"job {jobid} submitted", sub="submitted", jobid=jobid)
+            print(f"[remote] submitted job {jobid} (qos {r['qos']}). "
+                  f"Log on {TARGET}: {log_path(r, job_dir, jobid)}")
+            lap("job script + sbatch")
         if tfile is not None:
-            tm.add(tfile, "upload to Mufasa + submit", t_up0, time.time(), where="this PC",
+            tm.add(tfile, f"upload to {TARGET} + submit", t_up0, time.time(), where="this PC",
                    subphases=up_subs)
         spec = {"config": os.path.abspath(config_path), "overrides": overrides or {},
                 "cwd": os.getcwd(), "jobid": jobid, "stages": list(stages), "date": date,
@@ -770,13 +938,13 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
             return jobid, "SUBMITTED"
 
         print(f"[remote] waiting for job {jobid} (poll {r['poll_s']}s; Ctrl-C or closing "
-              "the terminal stops waiting here, the job keeps running on Mufasa"
+              f"the terminal stops waiting here, the job keeps running on {TARGET}"
               + (" and the results are still downloaded)" if watcher else ")"))
         state = wait_job(client, r, jobid, verbose=True)
-        _, tail, _ = run_cmd(client, r, f"tail -n 30 {job_dir}/slurm-{jobid}.out 2>/dev/null")
+        _, tail, _ = run_cmd(client, r, f"tail -n 30 {log_path(r, job_dir, jobid)} 2>/dev/null")
         if tail:
             print("--- last lines of the job log ---\n" + tail + "\n---")
-        print(f"[remote] results on Mufasa: {r_sample}")
+        print(f"[remote] results on {TARGET}: {r_sample}")
         if not pull:
             return jobid, state
         _phase("pull", "downloading the results")
@@ -791,6 +959,36 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
         else:
             finish(client, sftp, r, spec, state)
         return jobid, state
+    finally:
+        client.close()
+
+
+def log_path(r, job_dir, jobid):
+    return posixpath.join(job_dir, (f"job-{jobid}.out" if r.get("kind") == "direct"
+                                    else f"slurm-{jobid}.out"))
+
+
+def check_gpu(client, r):
+    """simba: the GPU answers (driver up) — printed, not fatal when busy."""
+    code, out, err = run_cmd(client, r, "nvidia-smi --query-gpu=name,memory.used,memory.total "
+                                        "--format=csv,noheader")
+    if code != 0:
+        raise SystemExit(f"[remote] nvidia-smi failed on simba: {err or out}")
+    print(f"[remote] simba GPU: {out.splitlines()[-1].strip()}")
+
+
+def cancel(config_path, jobid, overrides=None):
+    """Stop a job (simba: kill its process group; Mufasa: scancel)."""
+    _, r, _, _ = load_settings(config_path, overrides)
+    client = connect(r)
+    try:
+        if r.get("kind") == "direct":
+            cmd = (f"cd ~/{JOBS_DIR} && touch {jobid}.cancel && "
+                   f"kill -TERM -- -$(cat {jobid}.pid) 2>/dev/null; echo $?")
+        else:
+            cmd = f"scancel {shlex.quote(str(jobid))}; echo $?"
+        _, out, _ = run_cmd(client, r, cmd)
+        print(f"[remote] cancel {jobid}: {'sent' if out.strip().endswith('0') else out}")
     finally:
         client.close()
 
@@ -811,12 +1009,20 @@ def wait_job(client, r, jobid, verbose=False):
         time.sleep(int(r["poll_s"]))
     if state == "UNKNOWN":
         print(f"[remote] warning: cannot read the state of job {jobid} "
-              "(check mufasa.slurm_bin_dirs); it may still be running")
+              + ("" if r.get("kind") == "direct" else "(check mufasa.slurm_bin_dirs)")
+              + "; it may still be running")
     return state
 
 
 def job_times(client, r, jobid):
     """(submit, start, end) of the job as epoch seconds (sacct), or None."""
+    if r.get("kind") == "direct":
+        _, out, _ = run_cmd(client, r, f"cat ~/{JOBS_DIR}/{jobid}.times 2>/dev/null")
+        try:
+            v = [float(x) for x in out.split()[-3:]]
+            return tuple(v) if len(v) == 3 else None
+        except ValueError:
+            return None
     _, out, _ = run_cmd(client, r, f"sacct -j {jobid} -n -X -P --format=Submit,Start,End")
     try:
         vals = out.splitlines()[0].strip().split("|")
@@ -834,8 +1040,12 @@ def finish(client, sftp, r, spec, state):
     times = job_times(client, r, spec["jobid"]) if tfile and not spec.get("_timed") else None
     if times:
         sub, start, end = times
-        tm.add(tfile, "SLURM queue (pending)", sub, start, where="Mufasa")
-        tm.add(tfile, "SLURM job (on Mufasa)", start, end, where="Mufasa", note=state)
+        if r.get("kind") == "direct":
+            tm.add(tfile, "queue (GPU lock)", sub, start, where="simba")
+            tm.add(tfile, "job (on simba)", start, end, where="simba", note=state)
+        else:
+            tm.add(tfile, "SLURM queue (pending)", sub, start, where="Mufasa")
+            tm.add(tfile, "SLURM job (on Mufasa)", start, end, where="Mufasa", note=state)
         spec["_timed"] = True             # a retry of the download does not add them again
     t0 = time.time()
     date, sample, stages = spec["date"], spec["sample"], spec["stages"]
@@ -875,7 +1085,7 @@ def spawn_watcher(spec, r):
     {log, done} paths, or None (then the caller downloads itself)."""
     if not r.get("detach_pull", True):
         return None
-    if not r.get("ssh_key_path"):
+    if not r.get("ssh_key_path") and r.get("kind") != "direct":
         print("[remote] no mufasa.ssh_key_path: the download cannot run in the background "
               "(it needs the password), it is done here at the end of the job")
         return None
@@ -964,7 +1174,8 @@ def watch(spec_path):
 
 def main():
     ap = argparse.ArgumentParser(description="Run vision / registration of a sample on "
-                                             "Mufasa (SLURM); needs mufasa.enabled: true")
+                                             "simba (simba.enabled) or Mufasa (SLURM, "
+                                             "mufasa.enabled)")
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="unified pipeline config")
     ap.add_argument("--sample", default=None, help="override sample_name")
     ap.add_argument("--stages", nargs="+", choices=COMPUTE_STAGES, default=None,
@@ -975,7 +1186,11 @@ def main():
                     help="print what would be uploaded and the run config, send nothing")
     ap.add_argument("--watch", default=None, metavar="SPEC_JSON",
                     help=argparse.SUPPRESS)       # the detached download (spawn_watcher)
+    ap.add_argument("--cancel", default=None, metavar="JOBID", help="stop a job")
     args = ap.parse_args()
+    if args.cancel:
+        cancel(args.config, args.cancel)
+        return
     if args.watch:
         watch(args.watch)
         return
