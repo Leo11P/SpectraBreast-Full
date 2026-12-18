@@ -6,21 +6,27 @@
 *.pt
 *.npz
 *.ply
-*.ckpt
 *.egg-info
 __pycache__
 
-DATA/
+DATA/*
+!DATA/camera_calibration_gc1020c/
+DATA/camera_calibration_gc1020c/*
+!DATA/camera_calibration_gc1020c/output/
+DATA/camera_calibration_gc1020c/output/*
+!DATA/camera_calibration_gc1020c/output/calibration/
+!DATA/camera_calibration_gc1020c/output/intrinsics/
+
 RESULTS/
 logs/
 
 vggt/
 mast3r/
 asmk/
+pow3r/
+.venv-*/
 
-# data (input / output)
-DATA/
-RESULTS/
+# data (input / output): DATA/* above (keeps the GC1020C calibration)
 input_data/
 *.hdr
 *.raw
@@ -35,12 +41,22 @@ checkpoints/
 *.onnx
 
 # robot SDK, URDF, meshes
-spectra/acquisition/fairino/
-spectra/acquisition/fairino_description/
-fairino/
-fairino_description/
 *.urdf
 *.stl
 *.STL
 *.dae
 *.pyd
+
+# keep these DATA folders (must stay after *.stl / *.STL / *.xlsx)
+!DATA/STLcomponenti/
+!DATA/STLcomponenti/**
+!DATA/Validation/
+!DATA/Validation/**
+DATA/Validation/Old/
+
+# per-PC / generated
+.DS_Store
+configs/.backup/
+spectra/scripts/net.local.env
+/calibration/
+spectra/acquisition/fairino_description/meshes/fairino5_v6_painted/

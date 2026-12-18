@@ -1,5 +1,10 @@
 """Top-level orchestrator: detect ArUcos, run a back-end, align, surface.
 
+The back-end (the reconstruction model) is chosen with ``vision.backend`` and
+loaded through ``backends/registry.py``; everything here works on the
+``BackendInputs`` / ``RawReconstruction`` contract (``backends/types.py``) and
+never reads a model's own config section.
+
 Usage::
 
     from spectra import run_reconstruction, load_config
@@ -35,13 +40,14 @@ from .align import (
     markers_best_fit_plane_rms_m,
     per_view_marker_corner_rmse_px,
 )
+from .backends.common import fuse_points, weighted_voxel_downsample
+from .backends.registry import load_backend, model_tag
 from .backends.types import RawReconstruction
 from .aruco import ArucoDetector, MarkerDetection, annotate_image
 from .config import ReconstructionConfig, RerunConfig, save_config, save_config_json
-from .coordinates import apply_output_z_reflection, reflect_z_sim3_matrix
-from .inputs import build_backend_inputs, canonicalize_images_with_exif
+from .inputs import build_backend_inputs, canonicalize_images_with_exif, undistort_images_inplace
 from .io_utils import (
-    clean_sfm_cache,
+    clean_cache_dirs,
     prepare_run_dir,
     save_mesh_as_ply,
     save_pointcloud_as_ply,
@@ -55,6 +61,7 @@ from .rerun_logging import (
     log_camera,
     log_cloud,
     log_surface_mesh,
+    log_world_up_z,
     resample_cloud_for_logging,
     rerun_flush,
     send_blueprint,
@@ -78,6 +85,11 @@ class ReconstructionResult:
 
 def _log_step(msg: str) -> None:
     print(f"[bold cyan]{msg}[/bold cyan]")
+    import re as _re
+    m = _re.match(r"Step (\d+)/(\d+) - (.*)", msg)
+    if m:  # TUI progress bar (spectra/progress.py; no-op outside the TUI)
+        from ..progress import phase as _phase
+        _phase("vision", m.group(3), k=int(m.group(1)), n=int(m.group(2)), sub=m.group(3))
 
 
 def _log_surface_cloud_open3d_web(
@@ -235,12 +247,6 @@ def _write_aruco_markers_3d(
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def _run_mast3r_backend(cfg: ReconstructionConfig, inputs) -> RawReconstruction:
-    from .backends.mast3r_backend import run_mast3r
-
-    return run_mast3r(cfg, inputs)
-
-
 def _refuse_with_ba_delta(
     point_map_world: np.ndarray,          # [V, Hn, Wn, 3] backend-scale world
     valid_masks: np.ndarray,              # [V, Hn, Wn] bool
@@ -284,32 +290,10 @@ def _refuse_with_ba_delta(
     fused_confidence = confidence_maps_network[valid_masks].astype(np.float32)
 
     if voxel_size > 0.0 and fused_points.shape[0] > 0:
-        # Simple confidence-weighted voxel downsample (kept local to avoid a
-        # backends -> pipeline cycle; mirrors the MASt3R back-end's helper).
-        keys = np.floor(fused_points / float(voxel_size)).astype(np.int64)
-        _, inv = np.unique(keys, axis=0, return_inverse=True)
-        inv = np.asarray(inv).reshape(-1)  # numpy>=2.0 may return shape [N,1] for axis=0
-        num_vox = int(inv.max()) + 1
-        weights = np.clip(fused_confidence.astype(np.float64), 1e-6, None)
-        weight_sum = np.bincount(inv, weights=weights, minlength=num_vox)
-        counts = np.bincount(inv, minlength=num_vox)
-
-        out_pts = np.zeros((num_vox, 3), dtype=np.float64)
-        out_cols = np.zeros((num_vox, 3), dtype=np.float64)
-        for d in range(3):
-            out_pts[:, d] = np.bincount(
-                inv, weights=weights * fused_points[:, d].astype(np.float64), minlength=num_vox
-            ) / np.maximum(weight_sum, 1e-12)
-            out_cols[:, d] = np.bincount(
-                inv, weights=weights * fused_colors[:, d].astype(np.float64), minlength=num_vox
-            ) / np.maximum(weight_sum, 1e-12)
-        out_conf = np.bincount(
-            inv, weights=fused_confidence.astype(np.float64), minlength=num_vox
-        ) / np.maximum(counts, 1)
-
-        fused_points = out_pts.astype(np.float32)
-        fused_colors = np.clip(out_cols, 0.0, 255.0).astype(np.uint8)
-        fused_confidence = out_conf.astype(np.float32)
+        # the same confidence-weighted voxel fusion the back-ends use
+        fused_points, fused_colors, fused_confidence = weighted_voxel_downsample(
+            fused_points, fused_colors, fused_confidence, voxel_size
+        )
 
     return refined_pm, fused_points, fused_colors, fused_confidence
 
@@ -336,21 +320,23 @@ def _fuse_point_maps_to_cloud(
 
 
 def _slice_raw_reconstruction(raw: RawReconstruction, keep_idx: np.ndarray) -> RawReconstruction:
-    """Restrict every per-view field to ``keep_idx`` and refresh ``fused_*`` from maps."""
+    """Restrict every per-view field to ``keep_idx`` and refresh ``fused_*`` from maps.
+
+    ``extra``: every entry with one element per view (array or list of length
+    V, as the contract asks) is sliced too; the others are kept as they are."""
     ki = np.asarray(keep_idx, dtype=np.int64)
+    V = int(raw.T_world_cam.shape[0])
     pm = raw.point_map_world[ki]
     vm = raw.valid_masks[ki]
     imgs = raw.images_network_uint8[ki]
     cmap = raw.confidence_maps_network[ki]
     fused_pts, fused_col, fused_cf = _fuse_point_maps_to_cloud(pm, vm, imgs, cmap)
     extra = dict(raw.extra)
-    geoms = extra.get("geometries")
-    if isinstance(geoms, list):
-        extra["geometries"] = [geoms[int(i)] for i in ki]
-    for key in ("T_world_cam_predicted", "intrinsics_predicted"):
-        arr = extra.get(key)
-        if isinstance(arr, np.ndarray) and arr.ndim >= 1 and arr.shape[0] == raw.T_world_cam.shape[0]:
-            extra[key] = arr[ki]
+    for key, val in raw.extra.items():
+        if isinstance(val, np.ndarray) and val.ndim >= 1 and val.shape[0] == V:
+            extra[key] = val[ki]
+        elif isinstance(val, (list, tuple)) and len(val) == V:
+            extra[key] = [val[int(i)] for i in ki]
     return replace(
         raw,
         fused_points=fused_pts,
@@ -388,6 +374,14 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
     )
     print(f"Run directory: [green]{run_dir}[/green]")
 
+    # Scale from the marker centres: the table is read now, not after the
+    # (long) backend, so that a missing or wrong table stops the run at once.
+    table_centers_m = None
+    if cfg.aruco.align_to_aruco and cfg.aruco.scale_from == "centers":
+        table_centers_m = _table_marker_centers_m(cfg.aruco.centers_table)
+        print(f"Scale from the marker centres: table [green]{cfg.aruco.centers_table}[/green] "
+              f"(markers {sorted(table_centers_m)})")
+
     backend_inputs = build_backend_inputs(
         rgb_dir=cfg.input.rgb_dir,
         pose_dir=cfg.input.pose_dir,
@@ -402,7 +396,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
     )
 
     # Bake EXIF Orientation into pixel buffers once, then reuse those paths
-    # everywhere downstream. MASt3R and the ArUco
+    # everywhere downstream. The back-end and the ArUco
     # detector all open files via cv2 / PIL / torchvision, which ignore EXIF
     # by default — so mixing upright and rotated/mirrored raw buffers (as
     # iPhone JPEGs do within a single batch) would otherwise feed backends
@@ -413,6 +407,20 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
         cache_dir=canonical_rgb_dir,
     )
     backend_inputs.image_paths = canonical_paths
+
+    # Lens undistortion (vision.input.undistort): the copies above become ideal
+    # pinhole images with the SAME K, so intrinsics.npy stays valid and every
+    # later consumer (back-end, ArUco, validation) sees the same images.
+    if cfg.input.undistort:
+        und = undistort_images_inplace(
+            canonical_paths,
+            K=backend_inputs.K_orig_gt,
+            dist=backend_inputs.distortion_coeffs,
+            camera_params_dir=cfg.input.camera_params_dir,
+            report_path=run_dir / "undistortion.json",
+        )
+        if und.get("applied"):
+            backend_inputs.distortion_coeffs = np.zeros_like(backend_inputs.distortion_coeffs)
 
     if cfg.rerun.enabled and not HAS_RERUN:
         print(
@@ -432,8 +440,9 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
         if not any(_log_flags):
             print("[yellow]Rerun: enabled, but every rerun.log_* flag is false: "
                   "the recording will contain no data.[/yellow]")
+        from ..acquisition.rerun_hub import APP_VISION
         init_rerun(
-            "Spectra_Reconstruction",
+            APP_VISION,
             int(cfg.rerun.grpc_port),
             rrd_path=rrd_path,
             live_viewer=bool(cfg.rerun.live_viewer),
@@ -450,12 +459,28 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
     num_detections = sum(len(d) for d in detections_per_view)
     print(f"Detected [green]{num_detections}[/green] markers across {num_views} views.")
 
-    _log_step("Step 3/6 - Running MASt3R-SfM")
-    _timer.begin("Step 3/6 - MASt3R-SfM backend")
-    raw = _run_mast3r_backend(cfg, backend_inputs)
+    # The back-end may use the detections (e.g. MASt3R's input zoom) and save
+    # what it fed the network in the run folder.
+    backend_inputs.aruco_detections = detections_per_view
+    backend_inputs.work_dir = run_dir
+
+    model = model_tag(cfg)
+    _log_step(f"Step 3/6 - Running the reconstruction backend ({model})")
+    # the label keeps the word "backend": the validation reads its time from it
+    _timer.begin(f"Step 3/6 - Reconstruction backend ({model})")
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    raw = load_backend(cfg.backend)(cfg, backend_inputs)
+    # peak GPU memory of the back-end (torch allocations of this process)
+    backend_peak_vram_gb = (float(torch.cuda.max_memory_allocated()) / 1e9
+                            if torch.cuda.is_available() else None)
+    raw.alignment_info = {**(raw.alignment_info or {}), "backend_peak_vram_gb": backend_peak_vram_gb}
     print(
-        f"Backend produced [green]{raw.fused_points.shape[0]:,}[/green] fused points; "
+        f"Backend [green]{raw.backend_name}[/green]"
+        + (f" ({raw.variant})" if raw.variant else "")
+        + f" produced [green]{raw.fused_points.shape[0]:,}[/green] fused points; "
         f"frame = [green]{raw.frame_description}[/green]"
+        + (" (metric)" if raw.metric_frame else "")
     )
 
     aligned_cloud = raw.fused_points
@@ -468,20 +493,17 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
     aligned_markers_in_output_frame: Dict[int, np.ndarray] = {}
     aruco_geometric_qc: Dict[str, Any] | None = None
     view_rejection_meta: Dict[str, Any] | None = None
+    backend_to_output_scale = 1.0
 
-    # The backend frame is metric only if the backend actually reconstructed
-    # with the robot poses (dense variant). The sfm variant estimates its own
-    # cameras at an arbitrary scale even when pose files are loaded, so there
-    # the ArUco edge length must set the scale.
-    poses_known = (
-        bool((raw.alignment_info or {}).get("gt_poses_used", False))
-        and backend_inputs.K_orig_gt is not None
-    )
+    # The backend frame is metric only if the backend says so (e.g. it
+    # reconstructed on the robot poses with the calibrated K). Otherwise its
+    # cameras are at an arbitrary scale, even when pose files are loaded, and
+    # the ArUco markers set the scale.
+    poses_known = bool(raw.metric_frame)
     if backend_inputs.T_world_cam_gt is not None and not poses_known:
         print(
-            f"[dim]Robot poses loaded but not used by the backend "
-            f"(pipeline_variant={cfg.mast3r.pipeline_variant}): the metric scale "
-            f"comes from the ArUco edge length ({cfg.aruco.marker_edge_length_mm:g} mm).[/dim]"
+            f"[dim]Robot poses loaded but the backend frame is not metric ({model}): "
+            f"the metric scale comes from the ArUco markers.[/dim]"
         )
 
     use_ba = bool(cfg.aruco.bundle_adjustment) and (num_detections > 0)
@@ -498,8 +520,11 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             K_per_view=raw.K_per_view_orig,
             T_world_cam_per_view=raw.T_world_cam,
             edge_length_m=cfg.aruco.marker_edge_length_m,
-            origin_marker_id=cfg.aruco.origin_marker_id,
             min_views_per_marker=cfg.aruco.min_views_per_marker,
+            frame_marker_ids=cfg.aruco.frame_marker_ids,
+            x_axis_marker_ids=cfg.aruco.x_axis_marker_ids,
+            scale_from=cfg.aruco.scale_from,
+            table_centers_m=table_centers_m,
             enforce_metric_scale=not poses_known,
             use_bundle_adjustment=use_ba,
             ba_options={
@@ -525,6 +550,20 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
                 "scale is NOT applied. Check vision.aruco.marker_edge_length_mm, the "
                 "hand-eye calibration and the pose units.[/yellow]"
             )
+        si = aruco_alignment.scale_info
+        if si.get("scale_from") == "centers":
+            print(
+                f"[green]Scale from the marker centres[/green]: {si['scale']:.6f} "
+                f"({len(si['marker_ids'])} markers; centre residual RMS "
+                f"{1000 * si['residual_rms_m']:.2f} mm, max {1000 * si['residual_max_m']:.2f} mm; "
+                f"leave-one-marker-out spread {100 * si['leave_one_out_spread']:.2f}%). "
+                f"The marker edge ({cfg.aruco.marker_edge_length_mm:g} mm) would give a scale "
+                f"{si['edge_vs_centers_pct']:+.2f}% different"
+                + ("" if si["applied"] else " — NOT applied: the backend frame is metric (robot poses)")
+            )
+            if si["residual_max_m"] > 0.001:
+                print("[yellow]A marker centre is more than 1 mm from the table after the fit: "
+                      "check the table (vision.aruco.centers_table) and the marker IDs.[/yellow]")
 
         if aruco_alignment.plane_frame is not None:
             ba = aruco_alignment.bundle_adjustment  # type: BundleAdjustmentResult | None
@@ -534,7 +573,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             # places the ArUco plane at Z=0. Step (1) is the key invariant that
             # makes every detected ArUco corner reproject to the stable 3D corner.
             if ba is not None and ba.marker_corners_m:
-                voxel_size = float(cfg.mast3r.voxel_size)
+                voxel_size = float(raw.voxel_size)
                 (
                     refined_point_maps,
                     refused_points,
@@ -588,6 +627,9 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             s = aruco_alignment.sim3_scale
             R = aruco_alignment.rotation
             t = aruco_alignment.translation
+            # back-end units -> output units (the voxel of a later re-fusion)
+            backend_to_output_scale = float(s) * (
+                float(ba.scale_m_per_backend) if (ba is not None and ba.marker_corners_m) else 1.0)
 
             aligned_cloud = apply_similarity_to_points(backend_cloud_points, s, R, t)
             aligned_colors = backend_cloud_colors
@@ -625,13 +667,18 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
                 f"corners reprojected with output cameras → RMSE [cyan]{reproj_qc['rmse_px']:.3f} px[/cyan] "
                 f"(max {reproj_qc['max_px']:.3f}, p95 {reproj_qc['p95_px']:.3f}, n={reproj_qc['num_observations']})"
             )
-            # >2% off means the output frame is not at the configured metric scale.
+            # >2% off means the output frame is not at the configured metric scale
+            # (scale from the edge), or that the configured edge is off (scale
+            # from the marker centres).
             edge_ok = abs(edge_mm / edge_cfg_mm - 1.0) <= 0.02
+            from_centers = aruco_alignment.scale_info.get("scale_from") == "centers"
             print(
                 f"[{'dim' if edge_ok else 'yellow'}]Marker edge in the output frame: median "
                 f"{edge_mm:.3f} mm (configured {edge_cfg_mm:g} mm)"
-                f"{'' if edge_ok else ' -> MISMATCH, the output is not at the configured scale'}"
-                f"[/{'dim' if edge_ok else 'yellow'}]"
+                + ("" if edge_ok else
+                   " -> the configured edge looks off (the scale comes from the marker centres)"
+                   if from_centers else " -> MISMATCH, the output is not at the configured scale")
+                + f"[/{'dim' if edge_ok else 'yellow'}]"
             )
             if plane_rms_m > 0.015:
                 print(
@@ -645,6 +692,13 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
                 f"scale={aruco_alignment.scale:.6f} (applied={s:.6f}), "
                 f"MAD={aruco_alignment.scale_mad:.6f}"
             )
+            fi = aruco_alignment.frame_info
+            print(
+                f"[dim]Output frame:[/dim] origin = {fi.get('origin')} "
+                f"{fi.get('origin_marker_ids')}, X = {fi.get('x_axis')}, Z towards the cameras"
+            )
+            for w in aruco_alignment.warnings:
+                print(f"[yellow]ArUco warning: {w}[/yellow]")
         else:
             print("[yellow]ArUco plane fit failed; keeping backend output frame.[/yellow]")
     else:
@@ -691,11 +745,15 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             aligned_point_maps = aligned_point_maps[ki]
             aligned_poses = aligned_poses[ki]
             raw = _slice_raw_reconstruction(raw, ki)
-            aligned_cloud, aligned_colors, aligned_confidence = _fuse_point_maps_to_cloud(
-                aligned_point_maps,
-                raw.valid_masks,
-                raw.images_network_uint8,
-                raw.confidence_maps_network,
+            # the same fusion as the back-end (voxel, cap): with or without
+            # rejected views the cloud has the same density
+            vm = raw.valid_masks
+            aligned_cloud, aligned_colors, aligned_confidence = fuse_points(
+                [aligned_point_maps[vm].astype(np.float32)],
+                [raw.images_network_uint8[vm].astype(np.uint8)],
+                [raw.confidence_maps_network[vm].astype(np.float32)],
+                float(raw.voxel_size) * backend_to_output_scale,
+                int(raw.max_points) if raw.max_points > 0 else int(vm.sum()) + 1,
             )
             detections_per_view = [detections_per_view[int(i)] for i in ki]
             annotated_rgb_per_view = [annotated_rgb_per_view[int(i)] for i in ki]
@@ -767,14 +825,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
         f"grid {surface.grid_shape[0]}x{surface.grid_shape[1]} @ step {surface.grid_step:.6f}"
     )
 
-    if cfg.output.z_axis_points_down:
-        apply_output_z_reflection(
-            aligned_cloud=aligned_cloud,
-            aligned_poses=aligned_poses,
-            aligned_markers_in_output_frame=aligned_markers_in_output_frame,
-            surface=surface,
-        )
-        print("[dim]Output frame: world +Z points down (Z negated).[/dim]")
+    frame_meta = _output_frame_meta(aruco_alignment, aligned_poses)
 
     _log_step("Step 6/6 - Writing outputs and logging to Rerun")
     _timer.begin("Step 6/6 - Write outputs + Rerun")
@@ -792,6 +843,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
         aligned_markers_output_frame=aligned_markers_in_output_frame,
         aruco_geometric_qc=aruco_geometric_qc,
         view_rejection_meta=view_rejection_meta,
+        frame_meta=frame_meta,
     )
 
     if cfg.rerun.enabled and HAS_RERUN:
@@ -806,7 +858,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
             aruco_alignment=aruco_alignment,
             aligned_markers_in_output_frame=aligned_markers_in_output_frame,
             annotated_rgb_per_view=annotated_rgb_per_view,
-            confidence_percentile=cfg.mast3r.confidence_percentile,
+            confidence_percentile=raw.confidence_percentile,
             rerun_cfg=cfg.rerun,
         )
         # Waiting only makes sense with a live viewer and a real terminal: under
@@ -835,8 +887,9 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
     except OSError as exc:
         print(f"[yellow]Could not write vision timings.json: {exc}[/yellow]")
 
-    if cfg.output.clean_sfm_cache and clean_sfm_cache(cfg.output.root):
-        print("[dim]Removed intermediate .mast3r_sfm_cache/[/dim]")
+    if cfg.output.clean_sfm_cache:
+        for removed in clean_cache_dirs(raw.cache_dirs):
+            print(f"[dim]Removed intermediate {removed.name}/[/dim]")
 
     print(f"[green]Done in {time.time() - t0:.1f} s. Outputs: {run_dir}[/green]")
 
@@ -856,6 +909,7 @@ def run_reconstruction(cfg: ReconstructionConfig) -> ReconstructionResult:
         ),
         metadata={
             "backend": raw.backend_name,
+            "model": model,
             "run_name": run_name,
             "duration_s": time.time() - t0,
             **({"view_rejection": view_rejection_meta} if view_rejection_meta is not None else {}),
@@ -907,6 +961,37 @@ class _StepTimer:
             ],
         }
 
+def _output_frame_meta(
+    aruco_alignment: ArucoAlignment | None,
+    aligned_poses: np.ndarray,
+) -> Dict[str, Any]:
+    """Describe the output frame and check it: right-handed (camera rotations
+    with det +1) and Z towards the cameras (every camera at z > 0)."""
+    aligned = aruco_alignment is not None and aruco_alignment.plane_frame is not None
+    meta: Dict[str, Any] = {
+        "convention": (
+            "ArUco frame: markers at z = 0, +Z towards the cameras, right-handed, metres"
+            if aligned else "backend frame (no ArUco alignment), metres"
+        ),
+        **(dict(aruco_alignment.frame_info) if aligned else {}),
+    }
+    if aligned_poses is not None and len(aligned_poses):
+        det = np.linalg.det(np.asarray(aligned_poses, dtype=np.float64)[:, :3, :3])
+        cam_z = np.asarray(aligned_poses, dtype=np.float64)[:, 2, 3]
+        meta["check"] = {
+            "camera_rotation_det_min": float(det.min()),
+            "camera_rotation_det_max": float(det.max()),
+            "cameras_above_plane": f"{int((cam_z > 0).sum())}/{len(cam_z)}",
+        }
+        if det.min() < 0.0:
+            print("[yellow]Output frame check: some camera rotations have det < 0 "
+                  "(reflected frame).[/yellow]")
+        if aligned and (cam_z <= 0).any():
+            print(f"[yellow]Output frame check: {int((cam_z <= 0).sum())} camera(s) at "
+                  "z <= 0, below the marker plane.[/yellow]")
+    return meta
+
+
 def _write_outputs(
     run_dir: Path,
     cfg: ReconstructionConfig,
@@ -921,6 +1006,7 @@ def _write_outputs(
     aligned_markers_output_frame: Dict[int, np.ndarray] | None = None,
     aruco_geometric_qc: Dict[str, Any] | None = None,
     view_rejection_meta: Dict[str, Any] | None = None,
+    frame_meta: Dict[str, Any] | None = None,
 ) -> None:
     save_pointcloud_as_ply(
         run_dir / "cloud.ply",
@@ -957,12 +1043,7 @@ def _write_outputs(
     np.save(run_dir / "intrinsics_network_frame.npy", raw.K_per_view_network.astype(np.float32))
 
     if aruco_alignment is not None and aruco_alignment.plane_frame is not None:
-        sim3_to_save = (
-            reflect_z_sim3_matrix(aruco_alignment.sim3)
-            if cfg.output.z_axis_points_down
-            else aruco_alignment.sim3.astype(np.float32)
-        )
-        np.save(run_dir / "sim3_to_output_frame.npy", sim3_to_save)
+        np.save(run_dir / "sim3_to_output_frame.npy", aruco_alignment.sim3.astype(np.float32))
         _write_aruco_markers_3d(
             aruco_alignment,
             edge_length_m=cfg.aruco.marker_edge_length_m,
@@ -979,13 +1060,17 @@ def _write_outputs(
 
     metadata = {
         "backend": raw.backend_name,
+        "variant": raw.variant,
+        # <backend>[-<variant>]: also the name of the results folder
+        "model": model_tag(cfg),
+        "metric_frame": bool(raw.metric_frame),
         "frame_description": raw.frame_description,
         "num_images": int(raw.T_world_cam.shape[0]),
         "num_cloud_points": int(aligned_cloud.shape[0]),
         "num_surface_points": int(surface.points.shape[0]),
         "num_surface_triangles": int(surface.triangles.shape[0]),
         "num_aruco_detections": int(sum(len(d) for d in detections_per_view)),
-        "z_axis_points_down": bool(cfg.output.z_axis_points_down),
+        "frame": frame_meta,
         "aruco_alignment": None,
         "alignment_info": raw.alignment_info,
     }
@@ -996,6 +1081,8 @@ def _write_outputs(
             "scale_input_to_meters": float(aruco_alignment.scale),
             "scale_mad": float(aruco_alignment.scale_mad),
             "sim3_scale_applied": float(aruco_alignment.sim3_scale),
+            "scale_from": aruco_alignment.scale_info.get("scale_from", "markers"),
+            "scale_info": aruco_alignment.scale_info,
             "warnings": aruco_alignment.warnings,
         }
         ba: BundleAdjustmentResult | None = aruco_alignment.bundle_adjustment
@@ -1016,6 +1103,20 @@ def _write_outputs(
     if view_rejection_meta is not None:
         metadata["view_rejection"] = view_rejection_meta
     (run_dir / "reconstruction_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+
+def _table_marker_centers_m(path) -> Dict[int, np.ndarray]:
+    """{marker id: centre} of the cassette table, metres (CAD frame), for
+    vision.aruco.scale_from 'centers'. The centre does not depend on the edge."""
+    if path is None or not Path(path).is_file():
+        raise RuntimeError(
+            f"vision.aruco.scale_from is 'centers' but the marker table was not found ({path}): "
+            "set vision.aruco.centers_table, or put it in DATA/validation/")
+    from ..validation.fixture import read_fixture
+
+    fixture = read_fixture(Path(path))
+    return {int(i): np.asarray(c, dtype=np.float64).reshape(4, 3).mean(axis=0) / 1000.0
+            for i, c in fixture.corners_mm.items()}
 
 
 def _write_ba_diagnostics(alignment: ArucoAlignment, path: Path) -> None:
@@ -1053,6 +1154,8 @@ def _log_to_rerun(
     confidence_percentile: float,
     rerun_cfg: RerunConfig,
 ) -> None:
+    if aruco_alignment is not None and aruco_alignment.plane_frame is not None:
+        log_world_up_z()
     cloud_pts_vis, cloud_rgb_vis, cloud_conf_vis = resample_cloud_for_logging(
         points=aligned_cloud,
         colors=aligned_colors,

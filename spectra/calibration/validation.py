@@ -103,7 +103,7 @@ def _check_same_intrinsics(P, K, D):
     used = os.path.join(P["cal_out"], "intrinsics_used.json")
     if not os.path.exists(used):
         return
-    with open(used) as f:
+    with open(used, encoding="utf-8") as f:
         d = json.load(f)
     if not (np.allclose(np.array(d["K"]), K) and np.allclose(np.array(d["D"]), D)):
         print(f"\n  WARNING: these intrinsics differ from the ones used by the calibration "
@@ -158,7 +158,7 @@ def run(cfg):
     nan3 = (float('nan'),) * 3
     dX = {r[0]: (r[1], r[5], r[6]) for r in pv_X}
     dY = {r[0]: (r[1], r[5], r[6]) for r in pv_Y}
-    with open(csv, "w") as f:
+    with open(csv, "w", encoding="utf-8") as f:
         f.write("view,X_px_mean,X_mm_mean,X_3Dmm,Y_px_mean,Y_mm_mean,Y_3Dmm\n")
         for n in sorted(dX):
             xp, xm, x3 = dX[n]

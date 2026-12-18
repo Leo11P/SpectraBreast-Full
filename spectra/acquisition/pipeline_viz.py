@@ -5,26 +5,33 @@ pipeline_viz.py
 Rerun visualisation orchestration for the acquisition pipeline (acquire.py).
 
 GOAL
-    A SINGLE Rerun window that, during a real acquisition, shows in sequence:
+    The SAME Rerun window as the live viewer (rerun_hub: one app, one
+    recording, layout from `rerun_hub.cell_blueprint(acquisition=True)`).
+    The robot and the live camera stay visible the whole time; on top of them,
+    during a real acquisition:
 
       Phase 1 (prelude, VIZ_PRELUDE_S seconds, configurable):
-        ONLY the generated camera poses (frustums) + the target cube with its
-        tolerances. The robot is NOT visible.
+        the generated camera poses (frustums) + the target cube with its
+        tolerances.
 
       Phase 2 (execution):
-        the prelude poses disappear; the robot appears, animated in real time
-        (URDF driven by the joints read live). Every time the robot stops at a
-        FINAL pose (the one where it is about to take the photo), that frustum
-        is logged and STAYS visible while the robot moves on to the next poses.
+        the prelude poses disappear; the robot moves (URDF driven by the
+        joints read live). Every time it stops at a FINAL pose (where it takes
+        the photo), that frustum is logged and STAYS visible.
 
       Phase 3 (end):
-        the robot disappears; ALL acquired poses + the target cube remain
-        visible. The viewer stays open.
+        ALL acquired poses + the target cube remain visible; the robot keeps
+        streaming. The viewer stays open.
+
+    When SPECTRA_VIEWER_OWNS_ROBOT=1 (set by the TUI, whose live viewer already
+    streams the joints and the camera) this module does not log the joints or
+    the camera frame itself: it only adds the acquisition content.
 
 DESIGN PRINCIPLES
     - rerun_viz.py only holds the logging helpers used here
       (`_log_joint_transforms`, `_log_camera_frame`, `_log_collision_boxes`,
-      `_log_floor`, `_check_urdf_meshes`); this module drives them.
+      `_check_urdf_meshes`); this module drives them. The floor is
+      rerun_hub.log_floor, the same plate as the live viewer.
     - The support modules (`collision_fr5`, the URDF + meshes) live in this
       same folder (spectra/acquisition/, see DEFAULT_VIZ_REPO). All numeric
       parameters (hand-eye, camera box) come from default.yaml[acquisition].
@@ -32,7 +39,7 @@ DESIGN PRINCIPLES
       frame; the URDF robot lives in metres in the `base_link` frame. Like the
       rest of the pipeline, we assume the two base frames coincide:
       we convert mm->m and declare `rr.CoordinateFrame("base_link")` (the same
-      trick rerun_viz uses for aruco/floor/collision boxes), so everything
+      trick rerun_viz uses for aruco/collision boxes), so everything
       is consistent in the same scene as the robot.
     - Any viz error is NOT fatal for the acquisition: a warning is printed
       and the pipeline continues without the viewer.
@@ -66,6 +73,7 @@ COLOR_PHOTO = [40, 200, 90]                  # final acquired poses (phase 2/3)
 COLOR_CUBE = [255, 60, 60, 60]               # target cube (semi-transparent)
 COLOR_CUBE_EDGE = [255, 60, 60]
 COLOR_CENTROID = [255, 60, 60]
+COLOR_PHANTOM = [235, 200, 60, 170]          # validation phantom (STL, semi-transparent)
 
 FRUSTUM_RADIUS_M = 0.0015
 POINT_RADIUS_M = 0.004
@@ -86,6 +94,20 @@ def _frustum_strips_m(T_cam2base_mm, K, w, h, length_m):
     strips = [[cam_pos.tolist(), c] for c in corners]        # apex -> 4 corners
     strips.append([corners[0], corners[1], corners[2], corners[3], corners[0]])
     return strips, cam_pos.tolist()
+
+
+# Live camera overlay: border colour per acquisition phase (RGBA). On "shot"
+# the border flashes white for SHOT_FLASH_S so the capture is visible even if
+# the grab itself takes a fraction of a second.
+PHASE_COLORS = {
+    "moving": (255, 200, 0, 255),
+    "centring (servo)": (0, 170, 255, 255),
+    "settling": (255, 120, 0, 255),
+    "shot": (255, 255, 255, 255),
+    "saved": (0, 220, 120, 255),
+}
+SHOT_FLASH_S = 0.8
+LIVE_CAMERA_HZ = 10
 
 
 class PipelineViz:
@@ -113,16 +135,17 @@ class PipelineViz:
         self.memory_limit = str(vcfg.get("memory_limit", DEFAULT_MEMORY_LIMIT))
         self.frustum_len_m = float(vcfg.get("frustum_len_m", DEFAULT_FRUSTUM_LEN_M))
         self.viz_repo = os.path.normpath(vcfg.get("repo_dir", DEFAULT_VIZ_REPO))
-        self.show_floor = bool(vcfg.get("show_floor", True))
         self.show_camera_frame = bool(vcfg.get("show_camera_frame", True))
         self.show_collision_boxes = bool(vcfg.get("show_collision_boxes", True))
-        self.cam_pinhole_distance_m = float(vcfg.get("camera_pinhole_distance_m", 0.06))
+        from rerun_hub import CAM_FRUSTUM_M          # same frustum as the live viewer
+        self.cam_pinhole_distance_m = float(vcfg.get("camera_pinhole_distance_m", CAM_FRUSTUM_M))
 
         # camera+adapter box (physical dimensions) and floor height: SINGLE
         # source of truth = default.yaml[acquisition] (camera_box: / collision.floor_margin_mm),
         # NOT the rerun-viz project config.yaml (a different calibration/
         # geometry, used only for URDF/mesh/code).
         self.camera_box_cfg = cfg.get("camera_box") if isinstance(cfg, dict) else None
+        self.cfg = cfg if isinstance(cfg, dict) else {}
         ccfg = (cfg.get("collision") or {}) if isinstance(cfg, dict) else {}
         self.floor_margin_mm = float(ccfg.get("floor_margin_mm", 15.0))
 
@@ -143,6 +166,14 @@ class PipelineViz:
         self._thread = None
         self._n_photo = 0
         self._revealed = False
+        self._cam = None                # live camera stream (attach_camera)
+        self._cam_thread = None
+        self._state = {}
+        self._state_lock = threading.Lock()
+        self._t_shot = 0.0
+        self._aruco = None
+        self._upright = None             # rerun_hub.UprightView (set with the hub)
+        self.hub = None
 
     # ------------------------------------------------------------------ setup
     def _configure_viz_globals(self, viz, col, urdf_path):
@@ -161,33 +192,47 @@ class PipelineViz:
         else:
             T_c2g = self._fallback_camera_box()["T_cam2gripper"]
 
-        CB = self.camera_box_cfg or self._fallback_camera_box()
+        # what is on the flange (acquisition.end_effector; None = camera box only)
+        import end_effector
+        ee = end_effector.from_cfg(self.cfg)
+        end_effector.apply_to_collision_module(col, ee)
+        CB = self.camera_box_cfg
+        if CB is None and end_effector.uses_camera_box(ee):
+            CB = self._fallback_camera_box()
 
-        # collision_fr5: camera FK + collision box of the live robot
+        # collision_fr5: camera FK + end-effector geometry of the live robot
         col.URDF_PATH = urdf_path
         col.MIN_Z_MM = self.floor_margin_mm
         col.EULER_ORDER = self.euler_order
         col.T_CAM2GRIPPER_MM = T_c2g.copy()
-        col.CAM_BOX_L_MM = float(CB["length_mm"])
-        col.CAM_BOX_W_MM = float(CB["width_mm"])
-        col.CAM_BOX_H_MM = float(CB["height_mm"])
-        col.SUPPORT_EXTENSION_MM = float(CB["support_extension_mm"])
-        col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
-                                              CB.get("margin_mm", 10.0)))
+        if CB is not None:
+            col.CAM_BOX_L_MM = float(CB["length_mm"])
+            col.CAM_BOX_W_MM = float(CB["width_mm"])
+            col.CAM_BOX_H_MM = float(CB["height_mm"])
+            col.SUPPORT_EXTENSION_MM = float(CB["support_extension_mm"])
+            col.CAM_BOX_MARGIN_MM = float(CB.get("collision_margin_mm",
+                                                  CB.get("margin_mm", 10.0)))
+        tip = None if ee is None else ee.get("probe_tip_flange_mm")
+        viz.PROBE_TIP_FLANGE_M = None if tip is None else np.asarray(tip, float) / 1000.0
+        viz.PROBE_TIP_FLANGE_R = None if ee is None else ee.get("probe_tip_flange_R")
+        if ee is not None:
+            print(f"[viz] end effector: {end_effector.describe(ee)}")
 
-        # rerun_viz: only what _log_camera_frame / _log_floor need
+        # rerun_viz: only what _log_camera_frame needs
         viz.URDF_PATH = urdf_path
         viz.MIN_Z_MM = self.floor_margin_mm
         viz.T_CAM2GRIPPER = T_c2g.copy()
         viz.POLL_HZ = self.poll_hz
-        viz.SHOW_FLOOR = self.show_floor
-        viz.SHOW_CAMERA_FRAME = self.show_camera_frame
+        # no camera frustum when the mount carries no camera (probe only)
+        viz.SHOW_CAMERA_FRAME = self.show_camera_frame and (ee is None or ee.get("camera") is not None)
         viz.SHOW_COLLISION_BOXES = self.show_collision_boxes
         viz.CAM_PINHOLE_DISTANCE_M = self.cam_pinhole_distance_m
         # pinhole panel intrinsics: use the REAL pipeline ones if available
-        viz.PINHOLE_K = self.K
-        viz.PREF_W = self.img_w
-        viz.PREF_H = self.img_h
+        import rerun_hub
+        sc = rerun_hub.LIVE_SCALE                 # live images are logged scaled
+        viz.PINHOLE_K = rerun_hub.scaled_K(self.K, sc)
+        viz.PREF_W = int(round(self.img_w * sc))
+        viz.PREF_H = int(round(self.img_h * sc))
 
     def _fallback_camera_box(self):
         """Fallback ONLY if default.yaml[acquisition] does not define 'camera_box:' (backward compat):
@@ -199,9 +244,9 @@ class PipelineViz:
             vc = yaml.safe_load(f) or {}
         CB = dict(vc.get("camera_box", {}))
         CB["T_cam2gripper"] = np.array(CB["T_cam2gripper"], dtype=float)
-        print("[viz] warning: 'camera_box:' missing in default.yaml[acquisition], using "
-              f"{cfg_path} (add 'camera_box:' to default.yaml[acquisition] to remove "
-              "this dependency)")
+        print("[viz] warning: 'camera_box:' missing in default.yaml "
+              f"(acquisition.camera.<type>.camera_box), using {cfg_path} (add it to "
+              "remove this dependency)")
         return CB
 
     def start(self, centroid_mm):
@@ -216,7 +261,6 @@ class PipelineViz:
                 if os.path.isdir(src) and src not in sys.path:
                     sys.path.append(src)          # APPENDED: the local rerun_viz takes priority
             import rerun as rr
-            import rerun.urdf as rr_urdf
             import rerun.blueprint as bp
             import rerun_viz as viz             # local (spectra/acquisition/rerun_viz.py)
             import collision_fr5 as col         # local (spectra/acquisition/collision_fr5.py)
@@ -233,19 +277,30 @@ class PipelineViz:
                 os.environ["ROS_PACKAGE_PATH"] = os.pathsep.join([self.viz_repo] + parts)
 
             viz._check_urdf_meshes(urdf_path)     # SystemExit if the STL files are missing
+            import rerun_hub as _hub
+            viz._check_urdf_meshes(_hub.robot_view_urdf(urdf_path))
 
             self.rr, self.viz, self.col = rr, viz, col
             # initial blueprint already WITHOUT the robot (phase 1): no robot flash
             # at startup. robot_name deterministic from the URDF (<robot name=...>).
             self.robot_name = "fairino5_v6_robot"
-            rr.init("spectra_acquire_viz", spawn=True,
-                    default_blueprint=self._blueprint(show_robot=False))
-            rr.spawn(memory_limit=self.memory_limit)
-            print(f"[viz] viewer live (tetto RAM {self.memory_limit})")
+            import rerun_hub
+            self.hub = rerun_hub
+            self._upright = rerun_hub.UprightView()
+            reuse = rerun_hub.viewer_running()
+            rerun_hub.connect(self._blueprint(), memory_limit=self.memory_limit)
+            # previous acquisition / preview in the shared recording: cleared
+            for ent in (f"{viz.WORLD_ROOT}/acq", "captures", f"{viz.WORLD_ROOT}/aruco",
+                        f"{viz.WORLD_ROOT}/camera/image"):
+                rr.log(ent, rr.Clear(recursive=True))
+            print(f"[viz] {'reusing the open Rerun viewer' if reuse else 'viewer opened'} "
+                  f"(RAM cap {self.memory_limit}); acquisition layout")
+            if self.cfg.get("_dry_run"):
+                rr.set_time("plan", sequence=0)
 
-            self.urdf_tree = rr_urdf.UrdfTree.from_file_path(
-                urdf_path, entity_path_prefix=viz.WORLD_ROOT)
-            self.urdf_tree.log_urdf_to_recording()
+            # drawn: painted URDF if generated (stale / collision meshes
+            # blanked); urdf_path (plain) stays the collision model's
+            self.urdf_tree = rerun_hub.log_robot(rr, urdf_path, prefix=viz.WORLD_ROOT)
             self.robot_name = self.urdf_tree.name
 
             try:
@@ -258,10 +313,8 @@ class PipelineViz:
                       "robot camera/collision box disabled")
                 self.col_model = None
 
-            if viz.SHOW_FLOOR:
-                viz._log_floor(viz.MIN_Z_MM)
+            rerun_hub.log_floor(rr, viz.WORLD_ROOT)     # same plate as the live viewer
 
-            self._hide_robot()                    # phase 1: robot hidden (blueprint)
             self._log_target_cube(centroid_mm)    # cube + tolerances (persistent)
             self.ready = True
             print(f"[viz] scene ready: prelude phase {self.prelude_s:.1f}s "
@@ -277,47 +330,23 @@ class PipelineViz:
     def _base_frame(self):
         return self.rr.CoordinateFrame("base_link")
 
-    def _blueprint(self, show_robot):
-        """3D blueprint. Robot visibility is controlled with the view's content
-        FILTER (not with Clear: the URDF meshes are logged 'static'
-        and a temporal Clear does not hide them). By excluding its entity paths, the
-        robot (meshes + camera + collision box) disappears from the view while staying
-        in the data; cube/poses/floor stay visible."""
-        bp = self._bp
-        w = self.viz.WORLD_ROOT
-        name = self.robot_name or "fairino5_v6_robot"
-        contents = [f"+ /{w}/**"]
-        if not show_robot:
-            contents += [f"- /{w}/{name}/**",
-                         f"- /{w}/camera/**",
-                         f"- /{w}/collision/**"]
-        view3d = bp.Spatial3DView(
-            origin=f"/{w}", name="Robot", contents=contents,
-            eye_controls=bp.EyeControls3D(position=[1.8, 1.8, 1.2],
-                                          look_target=[0.0, 0.0, 0.45]),
-        )
-        return bp.Blueprint(view3d, collapse_panels=True)
+    def _blueprint(self, show_robot=True, timeline=None):
+        """The shared cell layout (rerun_hub.cell_blueprint) in its acquisition
+        flavour. The robot and the live camera are ALWAYS visible."""
+        return self.hub.cell_blueprint(acquisition=True)
 
     def _hide_robot(self):
-        """Phase 1/3: hides robot+camera+collision box from the view (blueprint)."""
-        try:
-            self.rr.send_blueprint(self._blueprint(show_robot=False), make_active=True)
-        except Exception:
-            pass
+        """No-op: the robot stays visible in every phase (kept for callers)."""
 
     def _show_robot(self):
-        """Phase 2: shows the animated robot."""
-        try:
-            self.rr.send_blueprint(self._blueprint(show_robot=True), make_active=True)
-        except Exception:
-            pass
+        """No-op: the robot is always shown (kept for callers)."""
 
     def _log_target_cube(self, centroid_mm):
         """Target cube at the centroid with half-sides = tolerances (mm->m)."""
         try:
             c = np.asarray(centroid_mm, float).ravel()[:3] / 1000.0
             half = self.target_tol_mm / 1000.0
-            base = f"{self.viz.WORLD_ROOT}/target"
+            base = f"{self.viz.WORLD_ROOT}/acq/target"
             self.rr.log(
                 f"{base}/cube",
                 self._base_frame(),
@@ -329,17 +358,41 @@ class PipelineViz:
                     radii=0.0015,
                     labels=["target +/- tolerances"],
                 ),
-                static=True,
+                static=False,
             )
             self.rr.log(
                 f"{base}/centroid",
                 self._base_frame(),
                 self.rr.Points3D([c.tolist()], colors=[COLOR_CENTROID],
                                  radii=POINT_RADIUS_M),
-                static=True,
+                static=False,
             )
         except Exception as exc:
             print(f"[viz] warning: target cube not logged ({exc})")
+
+    def show_phantom(self, phantom):
+        """Validation phantom (cassette + target STL) where the bootstrap markers
+        place it, in the base frame (mm -> m). From
+        acquire.validation_phantom_in_base."""
+        if not self.ready:
+            return
+        try:
+            v = np.asarray(phantom["vertices_mm"], float) / 1000.0
+            self.rr.log(
+                f"{self.viz.WORLD_ROOT}/acq/phantom/{phantom['name']}",
+                self._base_frame(),
+                self.rr.Mesh3D(vertex_positions=v,
+                               triangle_indices=np.asarray(phantom["faces"]),
+                               albedo_factor=COLOR_PHANTOM),
+                static=False,
+            )
+            # the phantom replaces the red target cube + centroid
+            self.rr.log(f"{self.viz.WORLD_ROOT}/acq/target", self.rr.Clear(recursive=True),
+                        static=False)
+            print(f"[viz] phantom {phantom['name']} shown ({phantom['file']}, "
+                  f"corner RMS {phantom['rms_mm']:.1f} mm)")
+        except Exception as exc:
+            print(f"[viz] warning: phantom not logged ({exc})")
 
     def _log_frustum(self, entity, T_cam2base_mm, color, static=False, label=None):
         try:
@@ -372,7 +425,7 @@ class PipelineViz:
         if not self.ready:
             return
         try:
-            base = f"{self.viz.WORLD_ROOT}/preview"
+            base = f"{self.viz.WORLD_ROOT}/acq/preview"
             strips_all, pts_all, strip_colors, pt_colors = [], [], [], []
             n_unsafe = 0
             for i, wp in enumerate(poses):
@@ -403,6 +456,66 @@ class PipelineViz:
         except Exception as exc:
             print(f"[viz] warning: pose preview not logged ({exc})")
 
+    def show_plan_playback(self, q_start, poses, forward_kin, check=None, steps=10):
+        """Preview only (the robot does not move): the robot with its end effector
+        goes through the planned sequence on the `plan` timeline - start pose ->
+        [pose above the sample] -> pose 1 -> ..., joint-space interpolation like
+        MoveJ, `steps` frames per move. Scrub the timeline to look at the end
+        effector against the arm, the floor and the sample. check(q) -> (ok,
+        reasons) (CollisionGuard.config_safe): the frames that fail get a red
+        point with the reasons at the flange."""
+        if not self.ready or self.urdf_tree is None or not poses:
+            return
+        try:
+            rr, viz = self.rr, self.viz
+            if self.col_model is not None:
+                # wrist3 -> flange offset, as in begin_robot_phase (here from the FK)
+                self.col_model.verbose = False
+                self.col_model.validate_tcp(q_start, forward_kin(q_start), set_tool=True)
+            seq = [(list(map(float, q_start)), "start")]
+            for i, wp in enumerate(poses, 1):
+                for q in wp.get("via") or []:
+                    seq.append((list(map(float, q)), f"above the sample -> {i}"))
+                seq.append((list(map(float, wp["joints"])),
+                            f"{i}: {wp['layer']} az={wp['azim_deg']:.0f}"))
+            frames = [(np.asarray(seq[0][0]), seq[0][1])]
+            for (q0, _), (q1, label) in zip(seq[:-1], seq[1:]):
+                q0, q1 = np.asarray(q0), np.asarray(q1)
+                frames += [(q0 + (q1 - q0) * s / steps, label if s == steps else None)
+                           for s in range(1, steps + 1)]
+            w = viz.WORLD_ROOT
+            n_bad = 0
+            for k, (q, label) in enumerate(frames):
+                rr.set_time("plan", sequence=k)
+                viz._log_joint_transforms(self.urdf_tree, q)
+                if self.col_model is not None and viz.SHOW_CAMERA_FRAME:
+                    viz._log_camera_frame(self.col_model, q)
+                if self.col_model is not None:
+                    viz._log_tool(self.col_model)
+                if self.col_model is not None and viz.SHOW_COLLISION_BOXES:
+                    viz._log_collision_boxes(self.col_model, q)
+                fk = forward_kin(q)
+                p = (np.asarray(fk[:3], float) / 1000.0).tolist() if fk else None
+                if label is not None and p is not None:
+                    rr.log(f"{w}/plan/pose", self._base_frame(),
+                           rr.Points3D([p], colors=[COLOR_PHOTO], radii=POINT_RADIUS_M,
+                                       labels=[label]))
+                ok, reasons = check(list(q)) if check is not None else (True, [])
+                if not ok and p is not None:
+                    n_bad += 1
+                    rr.log(f"{w}/plan/collision", self._base_frame(),
+                           rr.Points3D([p], colors=[COLOR_PREVIEW_UNSAFE],
+                                       radii=3 * POINT_RADIUS_M, labels=["; ".join(reasons)]))
+                else:
+                    rr.log(f"{w}/plan/collision", rr.Clear(recursive=False))
+            self.rr.send_blueprint(self._blueprint(show_robot=True, timeline="plan"),
+                                   make_active=True)
+            print(f"[viz] planned sequence on the `plan` timeline: {len(seq)} configurations, "
+                  f"{len(frames)} frames" + (f", {n_bad} in collision (red point)"
+                                             if check is not None else ""))
+        except Exception as exc:
+            print(f"[viz] warning: planned sequence not shown ({exc})")
+
     def wait_prelude(self):
         """Waits VIZ_PRELUDE_S seconds (robot still idle)."""
         if not self.ready:
@@ -424,8 +537,8 @@ class PipelineViz:
         # motion and joint reads must use separate sockets).
         try:
             from fairino import Robot
-            self.robot_viz = Robot.RPC(ip)
-            Robot.RPC.is_connect = True
+            from spectra import robot_link
+            self.robot_viz = robot_link.connect(ip, need_state=True, robot_module=Robot)
             ok, joints0 = self._read_joints(self.robot_viz)
             if not ok:
                 print("[viz] warning: the second robot connection cannot read the joints; "
@@ -467,7 +580,7 @@ class PipelineViz:
             return
         self._revealed = True
         try:
-            self.rr.log(f"{self.viz.WORLD_ROOT}/preview", self.rr.Clear(recursive=True))
+            self.rr.log(f"{self.viz.WORLD_ROOT}/acq/preview", self.rr.Clear(recursive=True))
             self._show_robot()
             print("[viz] robot shown (motion started); prelude poses hidden")
         except Exception:
@@ -487,23 +600,142 @@ class PipelineViz:
         return False, None
 
     def _viz_loop(self):
+        """Joint angles when they change (|dq| > 0.01 deg): a still robot costs
+        nothing. Camera and collision box are fixed to wrist3_link (TF tree):
+        logged once."""
         period = 1.0 / max(1, self.poll_hz)
+        last, fixed_logged = None, False
+        # under the TUI the always-on live viewer already streams the joints and
+        # the camera frame from t=0: logging them here too would only fight it
+        viewer_owns = self.hub.viewer_owns_robot()
         while not self._stop.is_set():
             t0 = time.time()
             if self.robot_viz is not None:
                 ok, joints = self._read_joints(self.robot_viz)
                 if ok:
                     try:
-                        self.viz._log_joint_transforms(self.urdf_tree, joints)
-                        if self.col_model is not None and self.viz.SHOW_CAMERA_FRAME:
-                            self.viz._log_camera_frame(self.col_model, joints)
-                        if self.col_model is not None and self.viz.SHOW_COLLISION_BOXES:
-                            self.viz._log_collision_boxes(self.col_model, joints)
+                        if not viewer_owns and (last is None or max(
+                                abs(a - b) for a, b in zip(joints, last)) > 0.01):
+                            self.viz._log_joint_transforms(self.urdf_tree, joints)
+                            last = joints
+                        if not fixed_logged:
+                            if (self.col_model is not None and self.viz.SHOW_CAMERA_FRAME
+                                    and not viewer_owns):
+                                self.viz._log_camera_frame(self.col_model, joints)
+                            if self.col_model is not None:
+                                self.viz._log_tool(self.col_model)
+                            if self.col_model is not None and self.viz.SHOW_COLLISION_BOXES:
+                                self.viz._log_collision_boxes(self.col_model, joints)
+                            fixed_logged = True
                     except Exception:
                         pass
             dt = time.time() - t0
             if dt < period:
                 time.sleep(period - dt)
+
+    # ------------------------------------------------------- live camera
+    def attach_camera(self, cam, aruco=None, D=None):
+        """aruco: cfg['aruco'] dict (dictionary, marker_length_mm) -> detected
+        markers drawn on the live image and in 3D."""
+        if aruco and self.ready and self._aruco is None:
+            try:
+                self._aruco = self.hub.ArucoOverlay(aruco["dictionary"],
+                                                    aruco["marker_length_mm"], self.K, D)
+            except Exception as exc:
+                print(f"[viz] ArUco overlay off ({exc})")
+        self._attach_camera(cam)
+
+    def _attach_camera(self, cam):
+        """Streams the camera into the frustum + the "Live camera" view, with a
+        border coloured by phase (set_state) and a white flash at each shot.
+        Only for cameras with a non-consuming peek() (GC1020C): it never takes
+        frames from the acquisition."""
+        if not self.ready or not hasattr(cam, "peek") or self._cam_thread is not None:
+            return
+        self._cam = cam
+        self._cam_thread = threading.Thread(target=self._cam_loop, daemon=True,
+                                            name="viz-camera")
+        self._cam_thread.start()
+
+    def set_state(self, **state):
+        """Same keys as the live window: pose, total, layer, azim, phase, saved."""
+        if not self.ready:
+            return
+        with self._state_lock:
+            self._state.update(state)
+            phase = self._state.get("phase")
+        if state.get("phase") == "shot":
+            self._t_shot = time.time()
+        if "phase" in state:
+            try:
+                st = self._state
+                self.rr.log("status", self.rr.TextLog(
+                    f"pose {st.get('pose', '?')}/{st.get('total', '?')}: {phase}"
+                    + (f" (saved {st['saved']})" if "saved" in st else ""),
+                    level="WARN" if phase == "shot" else "INFO"))
+            except Exception:
+                pass
+
+    def log_capture(self, img, tag):
+        """The image just saved, in the "Last capture" view."""
+        if not self.ready or img is None:
+            return
+        try:
+            rr = self.rr
+            rr.log("captures/last", self.hub.live_image(img))
+            h, w = [int(round(v * self.hub.LIVE_SCALE)) for v in img.shape[:2]]
+            rr.log("captures/last/label", rr.Boxes2D(
+                array=[0, 0, w, h], array_format=rr.Box2DFormat.XYWH,
+                colors=[PHASE_COLORS["saved"]], radii=4, labels=[f"saved img_{tag}"]))
+        except Exception:
+            pass
+
+    def _cam_loop(self):
+        rr, w = self.rr, self.viz.WORLD_ROOT
+        period = 1.0 / LIVE_CAMERA_HZ
+        last_age = None
+        while not self._stop.is_set():
+            t0 = time.time()
+            try:
+                img, age = self._cam.peek()
+                if img is not None and age != last_age:
+                    last_age = age
+                    with self._state_lock:
+                        st = dict(self._state)
+                    flash = (t0 - self._t_shot) < SHOT_FLASH_S
+                    phase = "shot" if flash else st.get("phase", "")
+                    color = PHASE_COLORS.get(phase, (200, 200, 200, 255))
+                    label = (f"CAPTURE {st.get('pose', '')}/{st.get('total', '')}" if flash
+                             else f"{phase}  pose {st.get('pose', '?')}/{st.get('total', '?')}"
+                                  f"  saved {st.get('saved', 0)}")
+                    sc = self.hub.LIVE_SCALE
+                    h, wd = img.shape[:2]
+                    n = 0
+                    up, U = self._upright, self.hub.UPRIGHT_ORIGIN
+                    R = None
+                    if self.robot_viz is not None:
+                        try:
+                            R = self.hub.camera_R_world(
+                                list(self.robot_viz.robot_state_pkg.flange_cur_pos),
+                                np.asarray(self.viz.T_CAM2GRIPPER, float)[:3, :3])
+                        except Exception:
+                            R = None
+                    up.update(R)
+                    if self._aruco is not None:
+                        n = self._aruco.log(img, f"{U}/image/aruco", f"{w}/aruco", upright=up)
+                        label += f"  ArUco {n}"
+                    rr.log(f"{w}/camera/image", rr.CoordinateFrame("camera_image"),
+                           self.hub.live_image(img))
+                    rr.log(f"{U}/image", up.image(img))
+                    rr.log(f"{U}/image/phase",
+                           rr.Boxes2D(array=[0, 0, wd * sc, h * sc],
+                                      array_format=rr.Box2DFormat.XYWH,
+                                      colors=[color], radii=7 if flash else 2.5,
+                                      labels=[label]))
+            except Exception:
+                pass
+            dt = time.time() - t0
+            self._stop.wait(max(0.0, period - dt))
 
     def log_photo_pose(self, T_cam2base_mm, tag):
         """Pins the frustum of the FINAL pose (where the photo is about to be taken):
@@ -511,9 +743,9 @@ class PipelineViz:
         if not self.ready:
             return
         self._n_photo += 1
-        entity = f"{self.viz.WORLD_ROOT}/photo_poses/p{tag}"
+        entity = f"{self.viz.WORLD_ROOT}/acq/photo_poses/p{tag}"
         self._log_frustum(entity, T_cam2base_mm, COLOR_PHOTO,
-                          static=True, label=str(tag))
+                          static=False, label=str(tag))
 
     # -------------------------------------------------------------- phase 3
     def finalize(self):
@@ -524,12 +756,14 @@ class PipelineViz:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-        #self._hide_robot()
+        if self._cam_thread is not None:
+            self._cam_thread.join(timeout=2.0)
+            self._cam_thread = None
         if self.robot_viz is not None:
             try:
                 self.robot_viz.CloseRPC()
             except Exception:
                 pass
             self.robot_viz = None
-        print(f"[viz] phase 3: robot hidden; {self._n_photo} acquired poses "
-              "shown + target cube. Viewer still open.")
+        print(f"[viz] done: {self._n_photo} acquired poses + target cube stay in the "
+              "viewer (robot still shown). Viewer still open.")

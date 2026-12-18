@@ -40,7 +40,7 @@ from typing import Dict
 def read_vision_timings(vision_dir: Path) -> Optional[Dict[str, Any]]:
     """Rilegge <vision_dir>/timings.json. None se assente/illeggibile.
 
-    vision_dir = RESULTS/<dd-mm-yyyy>/<sample>/vision
+    vision_dir = RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision
     """
     path = Path(vision_dir) / "timings.json"
     if not path.is_file():
@@ -52,8 +52,15 @@ def read_vision_timings(vision_dir: Path) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def _batch_model(model: Optional[str]) -> str:
+    if not model:
+        raise ValueError("Batch mode needs the reconstruction model (run_registration(model=...)), "
+                         "normally passed by the unified CLI / orchestrator.")
+    return model
+
+
 def _vision_dir_from_mesh(mesh_path) -> Optional[Path]:
-    """``.../<sample>/vision/surface_mesh.ply`` -> ``.../<sample>/vision``."""
+    """``.../<sample>/<model>/vision/surface_mesh.ply`` -> ``.../<sample>/<model>/vision``."""
     if mesh_path is None:
         return None
     return Path(mesh_path).parent
@@ -120,7 +127,8 @@ def _validate_inputs_exist(cfg: RegistrationConfig) -> list[str]:
         # on disk and reports (then skips) the ones that are not ready.
         return errors
 
-    checks = [(p.hsi_hdr, "HSI .hdr"), (p.mesh, "Mesh"), (p.aruco_json, "ArUco JSON")]
+    checks = [(p.hsi_hdr, "HSI .hdr"), (p.mesh, f"Surface ({cfg.source})"),
+              (p.aruco_json, "ArUco JSON")]
     if cfg.mode == "roi" or (cfg.mode == "sweep" and cfg.sweep.roi_mode):
         checks += [(p.liveview_png, "LiveView PNG")]
     for path, label in checks:
@@ -149,7 +157,7 @@ def _print_summary(cfg: RegistrationConfig, sample_name: str) -> None:
     print(f"  Sample        : {sample_name if cfg.mode != 'batch' else '(all discovered)'}")
     if cfg.mode != "batch":
         print(f"  HSI           : {cfg.paths.hsi_hdr}")
-        print(f"  Mesh          : {cfg.paths.mesh}")
+        print(f"  Surface       : {cfg.paths.mesh}  (source: {cfg.source})")
         print(f"  ArUco JSON    : {cfg.paths.aruco_json}")
         if cfg.mode == "roi" or (cfg.mode == "sweep" and cfg.sweep.roi_mode):
             print(f"  LiveView PNG  : {cfg.paths.liveview_png}")
@@ -187,6 +195,7 @@ def run_registration(
     data_root: Optional[Path] = None,
     results_root: Optional[Path] = None,
     results_date: Optional[str] = None,
+    model: Optional[str] = None,
     force_cpu: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -204,8 +213,12 @@ def run_registration(
     data_root, results_root, results_date :
         Required only for ``mode == "batch"`` (the batch discoverer scans
         ``data_root/input_registration/`` and writes per-sample outputs under
-        ``results_root/<results_date>/<sample>/registration``). ``results_date``
-        defaults to today.
+        ``results_root/<results_date>/<sample>/<model>/registration``).
+        ``results_date`` defaults to today.
+    model :
+        Reconstruction model whose vision runs batch mode uses
+        (``<backend>[-<variant>]``, see ``orchestrator.run_model``). Required
+        only for ``mode == "batch"``.
     force_cpu :
         If true, disables GPU raycasting even if torch/cupy are available.
     dry_run :
@@ -248,6 +261,7 @@ def run_registration(
     if dry_run:
         if cfg.mode == "batch" and data_root is not None and results_root is not None:
             from .batch import discover_samples
+            from ..orchestrator import registration_surface_name
             discover_samples(
                 data_root=Path(data_root),
                 results_root=Path(results_root),
@@ -255,6 +269,8 @@ def run_registration(
                 sample_regex=cfg.batch.sample_regex,
                 results_date=results_date,
                 marker_edge_length_mm=cfg.detection.marker_edge_length_mm,
+                surface_name=registration_surface_name(cfg.source),
+                model=_batch_model(model),
             )
         print("\n[Dry-run] Configuration valid; pipeline NOT executed.")
         return {"dry_run": True}
@@ -284,11 +300,13 @@ def run_registration(
             results_root=Path(results_root),
             results_date=results_date,
             render_fn=render_orthographic_topview_gpu if use_gpu_render else None,
+            model=_batch_model(model),
         )
         return {"summary_xlsx": xlsx_path}
 
     # ----- mode == "sweep" --------------------------------------------------
     if cfg.mode == "sweep":
+        from . import sweep as _sweep
         from .sweep import run_sweep
         xlsx_path = run_sweep(
             cfg=cfg,
@@ -298,7 +316,7 @@ def run_registration(
             sample_name=sample_name,
             render_fn=render_orthographic_topview_gpu if use_gpu_render else None,
         )
-        return {"summary_xlsx": xlsx_path}
+        return {"summary_xlsx": xlsx_path, "_subphases": list(_sweep.LAST_TIMINGS)}
 
     # ----- mode == "single" / "roi" -----------------------------------------
     return _run_single_or_roi(
@@ -322,6 +340,7 @@ def _run_single_or_roi(
     """Single / ROI path — mirrors the second half of legacy main.py."""
     from .pipeline import load_mesh, save_render, save_turbo_render
     from .pipeline_roi import run_full_pipeline_roi
+    from .pnp import pnp_settings
 
     res_pc = cfg.render.resolution_mm_per_px
     res_reg = cfg.render.resolution_reg_mm_per_px
@@ -418,6 +437,8 @@ def _run_single_or_roi(
         sample_name              = sample_name,
         precomputed_render       = precomputed_render,
         precomputed_render_reg   = precomputed_render_reg,
+        pnp_cfg                  = pnp_settings(cfg),
+        lookup_method            = cfg.lookup,
     )
     elapsed = time.time() - t0          # = registration + export (timer post-render)
     _reg_total = _t_render_total + elapsed   # render GPU + pipeline/export

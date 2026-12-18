@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OpenCV intrinsic calibration of the RealSense from the chessboard images in
+"""OpenCV intrinsic calibration of the robot camera from the chessboard images in
 input/calibration. Writes ONLY output/intrinsics/intrinsics_opencv.json (no
 input file is touched). Used when calibration.intrinsics.source is `opencv`.
 """
@@ -56,7 +56,7 @@ def run(cfg):
     tot_err, tot_pts, per_img = 0.0, 0, []
     for i in range(len(objpoints)):
         proj, _ = cv.projectPoints(objpoints[i], rvecs[i], tvecs[i], K, D)
-        e = cv.norm(imgpoints[i], proj, cv.NORM_L2) / len(proj)
+        e = cv.norm(imgpoints[i], proj, cv.NORM_L2) / np.sqrt(len(proj))   # per-view RMS
         per_img.append((used[i], e))
         tot_err += e**2 * len(proj)
         tot_pts += len(proj)
@@ -64,7 +64,7 @@ def run(cfg):
 
     print("\n" + "-" * 64)
     print(f"RMS (OpenCV):              {rms:.4f} px")
-    print(f"Mean reprojection error:   {mean_reproj:.4f} px")
+    print(f"RMS reprojection (recomp.): {mean_reproj:.4f} px")
     print(f"\nfx={K[0,0]:.3f}  fy={K[1,1]:.3f}  cx={K[0,2]:.3f}  cy={K[1,2]:.3f}")
     print(f"Distortion [k1 k2 p1 p2 k3]: {np.round(D.ravel(), 5)}")
 
@@ -76,7 +76,7 @@ def run(cfg):
     out = {"K": K.tolist(), "D": D.tolist(), "img_size": list(img_size),
            "source": "opencv calibrateCamera", "rms_px": float(rms),
            "mean_reproj_px": float(mean_reproj), "n_views": len(used)}
-    with open(P["intr_opencv"], "w") as f:
+    with open(P["intr_opencv"], "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
     print(f"\n[Output] {P['intr_opencv']}")
     if cfg["intrinsics"]["source"] != "opencv":

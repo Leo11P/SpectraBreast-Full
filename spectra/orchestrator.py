@@ -43,13 +43,18 @@ Inputs — stage first, sample second, for *every* mode including ``batch``::
 When several ``<sample>_*`` vision folders exist, the one whose suffix
 contains ``iphone`` wins; otherwise the first in alphabetical order.
 
-Outputs — grouped by run date (``dd-mm-yyyy``), then by sample::
+Outputs — grouped by run date (``dd-mm-yyyy``), then by sample, then by the
+reconstruction model (``<backend>[-<variant>]``, e.g. ``mast3r-sfm``: see
+``vision/backends/registry.py::model_tag``)::
 
-    RESULTS/<dd-mm-yyyy>/<sample>/vision/
-    RESULTS/<dd-mm-yyyy>/<sample>/registration/
-    RESULTS/<dd-mm-yyyy>/_batch/batch_summary.xlsx
+    RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/
+    RESULTS/<dd-mm-yyyy>/<sample>/<model>/registration/
+    RESULTS/<dd-mm-yyyy>/<sample>/<model>/validation/
+    RESULTS/<dd-mm-yyyy>/_batch/<model>/batch_summary.xlsx
 
-Re-running any command on the same day **overwrites** that day's folder
+Registration and validation work on the vision run of the model in the config
+(``vision.backend``), so two models run on the same day never share a folder.
+Re-running the SAME model on the same day **overwrites** that day's folder
 rather than creating a sibling. Pin a different day with
 ``results_date: "dd-mm-yyyy"`` in the YAML.
 
@@ -63,6 +68,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +78,7 @@ from .config import (
     UnifiedConfig,
 )
 from .vision.aruco import IMAGE_EXTENSIONS
+from .vision.backends.registry import model_tag
 
 
 # =============================================================================
@@ -104,6 +111,12 @@ def is_date_folder(name: str) -> bool:
 def run_root(results_root: Path, date: Optional[str] = None) -> Path:
     """``<results_root>/<dd-mm-yyyy>`` — the per-day root for all outputs."""
     return Path(results_root) / (date or today_folder())
+
+
+def run_model(cfg: UnifiedConfig) -> str:
+    """Name of the reconstruction model of ``cfg`` (``<backend>[-<variant>]``):
+    the folder level under the sample."""
+    return model_tag(cfg.vision)
 
 
 # ----- inputs ----------------------------------------------------------------
@@ -174,34 +187,59 @@ def default_hsi_hdr_path(data_root: Path, sample: str) -> Path:
     return registration_input_dir(data_root, sample) / f"{sample}_raw.hdr"
 
 
+def default_hsi_intrinsics_path(cfg) -> Path:
+    """intrinsics_opencv.json written by `spectra calibrate hsi` (same rule as
+    spectra/calibration/hsi_intrinsics.paths)."""
+    hsi = cfg.calibration.hsi if cfg.calibration is not None else None
+    if hsi is not None and hsi.output_dir:
+        out = Path(hsi.output_dir).expanduser()
+    else:
+        data = (Path(hsi.data_dir).expanduser() if hsi is not None and hsi.data_dir
+                else Path(cfg.data_root) / "HSI_calibration")
+        out = data / "output" / "intrinsics"
+    return out.resolve() / "intrinsics_opencv.json"
+
+
 def default_liveview_png_path(data_root: Path, sample: str) -> Path:
     return registration_input_dir(data_root, sample) / f"{sample}_raw.png"
 
 
 # ----- outputs ---------------------------------------------------------------
 
-def sample_output_dir(results_root: Path, sample: str, date: Optional[str] = None) -> Path:
-    return run_root(results_root, date) / sample
+def sample_output_dir(results_root: Path, sample: str, date: Optional[str] = None, *,
+                      model: str) -> Path:
+    """``<results_root>/<date>/<sample>/<model>``: everything of one sample
+    reconstructed with one model."""
+    return run_root(results_root, date) / sample / model
 
 
-def vision_output_dir(results_root: Path, sample: str, date: Optional[str] = None) -> Path:
-    return sample_output_dir(results_root, sample, date) / "vision"
+def vision_output_dir(results_root: Path, sample: str, date: Optional[str] = None, *,
+                      model: str) -> Path:
+    return sample_output_dir(results_root, sample, date, model=model) / "vision"
 
 
-def registration_output_dir(results_root: Path, sample: str, date: Optional[str] = None) -> Path:
-    return sample_output_dir(results_root, sample, date) / "registration"
+def registration_output_dir(results_root: Path, sample: str, date: Optional[str] = None, *,
+                            model: str) -> Path:
+    return sample_output_dir(results_root, sample, date, model=model) / "registration"
 
 
-def batch_summary_dir(results_root: Path, date: Optional[str] = None) -> Path:
-    return run_root(results_root, date) / "_batch"
+def batch_summary_dir(results_root: Path, date: Optional[str] = None, *, model: str) -> Path:
+    return run_root(results_root, date) / "_batch" / model
 
 
-def vision_mesh_path(results_root: Path, sample: str, date: Optional[str] = None) -> Path:
-    return vision_output_dir(results_root, sample, date) / "surface_mesh.ply"
+def vision_mesh_path(results_root: Path, sample: str, date: Optional[str] = None, *,
+                     model: str) -> Path:
+    return vision_output_dir(results_root, sample, date, model=model) / "surface_mesh.ply"
 
 
-def vision_aruco_path(results_root: Path, sample: str, date: Optional[str] = None) -> Path:
-    return vision_output_dir(results_root, sample, date) / "aruco_markers_3d.json"
+def registration_surface_name(source: str) -> str:
+    """File of the vision run registration works on (``registration.source``)."""
+    return "cloud.ply" if source == "cloud" else "surface_mesh.ply"
+
+
+def vision_aruco_path(results_root: Path, sample: str, date: Optional[str] = None, *,
+                      model: str) -> Path:
+    return vision_output_dir(results_root, sample, date, model=model) / "aruco_markers_3d.json"
 
 
 # =============================================================================
@@ -221,18 +259,21 @@ def find_vision_dir(
     results_root: Path,
     sample: str,
     date: Optional[str] = None,
+    *,
+    model: str,
 ) -> tuple[Path, bool]:
-    """Locate the vision outputs registration should consume.
+    """Locate the vision outputs (of ``model``) registration should consume.
 
     Prefers the requested run date (today by default). If that folder has no
-    usable vision run, falls back to the most recent dated folder that does,
-    so a registration-only run still works the day after a vision run.
+    usable vision run of ``model``, falls back to the most recent dated folder
+    that has one, so a registration-only run still works the day after a
+    vision run. Never a run of another model.
 
     Returns ``(vision_dir, is_fallback)``. When nothing usable exists the
     canonical path for ``date`` is returned with ``is_fallback=False``, and
     the downstream validator reports it as missing.
     """
-    preferred = vision_output_dir(results_root, sample, date)
+    preferred = vision_output_dir(results_root, sample, date, model=model)
     if vision_dir_complete(preferred):
         return preferred, False
 
@@ -244,7 +285,7 @@ def find_vision_dir(
             reverse=True,
         )
         for day in dated:
-            candidate = day / sample / "vision"
+            candidate = day / sample / model / "vision"
             if candidate != preferred and vision_dir_complete(candidate):
                 return candidate, True
 
@@ -255,9 +296,11 @@ def vision_outputs_present(
     results_root: Path,
     sample: str,
     date: Optional[str] = None,
+    *,
+    model: str,
 ) -> bool:
-    """True iff a usable vision run exists for ``date`` (no fallback)."""
-    return vision_dir_complete(vision_output_dir(results_root, sample, date))
+    """True iff a usable vision run of ``model`` exists for ``date`` (no fallback)."""
+    return vision_dir_complete(vision_output_dir(results_root, sample, date, model=model))
 
 
 def check_marker_edge(aruco_json: Path, marker_edge_length_mm: float) -> None:
@@ -326,6 +369,7 @@ def resolve_unified_paths(
     """
     sample = cfg.sample_name
     date = cfg.results_date
+    model = run_model(cfg)
     overrides: dict[str, Any] = {}
 
     # ------- vision.input -------------------------------------------------
@@ -341,11 +385,18 @@ def resolve_unified_paths(
         candidate = vision_camera_params_dir(cfg.data_root, sample)
         if candidate.is_dir():
             overrides["vision.input.camera_params_dir"] = str(candidate)
+    # marker table for vision.aruco.scale_from 'centers' (the validation one)
+    if _is_unset(cfg.vision.aruco.centers_table):
+        table = Path(cfg.data_root) / "validation" / (
+            cfg.validation.fixture_table if cfg.validation is not None
+            else "Tabella_marker_cassetta.xlsx")
+        if table.is_file():
+            overrides["vision.aruco.centers_table"] = str(table)
 
     # ------- vision.output ------------------------------------------------
     if _is_unset(cfg.vision.output.root):
         overrides["vision.output.root"] = str(
-            sample_output_dir(cfg.results_root, sample, date)
+            sample_output_dir(cfg.results_root, sample, date, model=model)
         )
     if _is_unset(cfg.vision.output.run_name):
         overrides["vision.output.run_name"] = "vision"
@@ -363,10 +414,11 @@ def resolve_unified_paths(
     # mistaken for a user-set path later on.
     if resolve_vision_handoff and (_is_unset(r_paths.mesh) or _is_unset(r_paths.aruco_json)):
         if vision_dir is None:
-            vision_dir, _ = find_vision_dir(cfg.results_root, sample, date)
+            vision_dir, _ = find_vision_dir(cfg.results_root, sample, date, model=model)
         vision_dir = Path(vision_dir)
         if _is_unset(r_paths.mesh):
-            overrides["registration.paths.mesh"] = str(vision_dir / "surface_mesh.ply")
+            overrides["registration.paths.mesh"] = str(
+                vision_dir / registration_surface_name(cfg.registration.source))
         if _is_unset(r_paths.aruco_json):
             overrides["registration.paths.aruco_json"] = str(
                 vision_dir / "aruco_markers_3d.json"
@@ -374,7 +426,7 @@ def resolve_unified_paths(
 
     if _is_unset(r_paths.output_dir):
         overrides["registration.paths.output_dir"] = str(
-            registration_output_dir(cfg.results_root, sample, date)
+            registration_output_dir(cfg.results_root, sample, date, model=model)
         )
 
     # liveview_png: only auto-derive when the run actually needs it, so
@@ -388,6 +440,10 @@ def resolve_unified_paths(
         overrides["registration.paths.liveview_png"] = str(
             default_liveview_png_path(cfg.data_root, sample)
         )
+
+    # ------- PnP: the HSI intrinsics of `spectra calibrate hsi` --------------
+    if _is_unset(cfg.registration.pnp.intrinsics):
+        overrides["registration.pnp.intrinsics"] = str(default_hsi_intrinsics_path(cfg))
 
     # ------- marker geometry: one source of truth -------------------------
     # The HSI cube and the 3D reconstruction see the SAME physical markers.
@@ -447,7 +503,8 @@ def run_registration_stage(
     if cfg.registration.mode != "batch":
         # batch picks (and checks) each sample's vision run in discover_samples
         mesh_dir = Path(cfg.registration.paths.mesh).parent
-        expected = vision_output_dir(cfg.results_root, sample, cfg.results_date)
+        expected = vision_output_dir(cfg.results_root, sample, cfg.results_date,
+                                     model=run_model(cfg))
         if mesh_dir == expected:
             print(f"[orchestrator] Vision run used by registration: {mesh_dir}")
         else:
@@ -461,13 +518,44 @@ def run_registration_stage(
         data_root=cfg.data_root,
         results_root=cfg.results_root,
         results_date=cfg.results_date or today_folder(),
+        model=run_model(cfg),
         force_cpu=force_cpu,
         dry_run=dry_run,
     )
     dt = time.time() - t0
     print(f"[orchestrator] Registration finished in {dt:.1f}s")
     result["elapsed_s"] = dt
+    if not dry_run and cfg.registration.mode != "batch":
+        # marker frame -> robot base: T_base_marker.json in the vision run and the
+        # spectral cloud in {B} next to the {M} one (never fatal)
+        from .base_frame import export_after_registration
+
+        result["base_frame"] = export_after_registration(
+            cfg, Path(cfg.registration.paths.mesh).parent, cfg.registration.paths.output_dir, sample)
     return result
+
+
+def _vision_subphases(run_dir) -> list[dict]:
+    """The steps of vision's timings.json, as timing sub-phases."""
+    try:
+        t = json.loads((Path(run_dir) / "timings.json").read_text(encoding="utf-8"))
+        return [{"name": p["label"], "seconds": p["seconds"]} for p in t.get("phases", [])]
+    except Exception:
+        return []
+
+
+def _registration_subphases(result: dict) -> list[dict]:
+    """single / roi: render + registration and export; sweep: renders + every pair."""
+    if result.get("_subphases"):
+        return list(result["_subphases"])
+    t = result.get("_timings") or {}
+    out = []
+    if t.get("render_total_s") is not None:
+        out.append({"name": "renders (GPU)", "seconds": t["render_total_s"]})
+    if t.get("pipeline_s") is not None:
+        out.append({"name": "registration + export (point cloud, Excel, Rerun)",
+                    "seconds": t["pipeline_s"]})
+    return out
 
 
 # =============================================================================
@@ -509,9 +597,12 @@ def run_full(
     cfg = resolve_unified_paths(cfg, resolve_vision_handoff=False)
     sample = sample_name or cfg.sample_name
     date = cfg.results_date or today_folder()
+    model = run_model(cfg)
+    vision_dir_today = vision_output_dir(cfg.results_root, sample, cfg.results_date, model=model)
 
     print("\n" + "=" * 68)
     print(f"  SPECTRA FULL — sample={sample!r}")
+    print(f"  model        : {model}")
     print(f"  data_root    : {cfg.data_root}")
     print(f"  results_root : {cfg.results_root}")
     print(f"  run date     : {date}")
@@ -521,42 +612,62 @@ def run_full(
 
     do_vision = "vision" in cfg.stages
     do_registration = "registration" in cfg.stages
+    do_validation = "validation" in cfg.stages
 
     out: dict[str, Any] = {"sample": sample, "date": date, "skipped_vision": False}
+    from .progress import phase as _phase
+    _steps = [s for s in ("vision", "registration", "validation") if s in cfg.stages]
+    _phase("plan", f"stages {' → '.join(_steps) or '-'}", steps=_steps + ["done"])
+
+    # Timing of the stages (spectra/timing.py): timing_job.json, merged with
+    # this PC's part (acquisition, Mufasa) in validation/timing/timing.xlsx.
+    from . import timing
+
+    tdir = timing.timing_dir(cfg.results_root, date, sample, model)
+    tfile = None if dry_run else tdir / timing.JOB
+    where = "Mufasa" if os.environ.get("SLURM_JOB_ID") else "this PC"
+    if tfile is not None:
+        timing.reset(tfile, sample=sample, stages=list(cfg.stages))
 
     if do_vision:
-        if not force_vision and vision_outputs_present(cfg.results_root, sample, cfg.results_date):
+        _phase("vision", f"vision ({model})")
+        if not force_vision and vision_outputs_present(cfg.results_root, sample, cfg.results_date,
+                                                       model=model):
             print(f"\n[orchestrator] Vision outputs already exist at "
-                  f"{vision_output_dir(cfg.results_root, sample, cfg.results_date)} "
+                  f"{vision_dir_today} "
                   f"— skipping vision stage.")
             print("  (use --force-vision to re-run and overwrite them)")
             out["skipped_vision"] = True
             out["vision"] = {
                 "skipped": True,
-                "run_dir": vision_output_dir(cfg.results_root, sample, cfg.results_date),
+                "run_dir": vision_dir_today,
             }
         else:
             if dry_run:
                 print("[orchestrator][dry-run] Would run vision stage.")
                 out["vision"] = {"skipped": False, "dry_run": True}
             else:
-                out["vision"] = run_vision_stage(cfg, sample_name=sample)
+                with timing.phase(tfile, "vision (3D reconstruction)", where) as subs:
+                    out["vision"] = run_vision_stage(cfg, sample_name=sample)
+                    subs += _vision_subphases(out["vision"].get("run_dir"))
     else:
         print("[orchestrator] Vision stage disabled (not in cfg.stages).")
 
     if do_registration:
+        _phase("registration", f"registration ({cfg.registration.mode})")
         if do_vision:
             # Registration consumes exactly the vision run of THIS invocation
             # (just produced, or the one for this date that caused the skip).
             # No fallback to an older run: a missing output is an error.
             # Paths set explicitly by the user are still left untouched.
-            vision_dir = Path(out["vision"].get(
-                "run_dir", vision_output_dir(cfg.results_root, sample, cfg.results_date)))
+            vision_dir = Path(out["vision"].get("run_dir", vision_dir_today))
             needs_handoff = (_is_unset(cfg.registration.paths.mesh)
                              or _is_unset(cfg.registration.paths.aruco_json))
-            if needs_handoff and not dry_run and not vision_dir_complete(vision_dir):
+            surface = registration_surface_name(cfg.registration.source)
+            if needs_handoff and not dry_run and not (
+                    vision_dir_complete(vision_dir) and (vision_dir / surface).is_file()):
                 raise FileNotFoundError(
-                    f"Vision run {vision_dir} has no surface_mesh.ply + aruco_markers_3d.json; "
+                    f"Vision run {vision_dir} has no {surface} + aruco_markers_3d.json; "
                     "refusing to register against an older vision run."
                 )
             cfg = resolve_unified_paths(cfg, vision_dir=vision_dir)
@@ -567,22 +678,56 @@ def run_full(
             print("[orchestrator][dry-run] Would run registration stage.")
             out["registration"] = {"dry_run": True}
         else:
-            out["registration"] = run_registration_stage(
-                cfg, sample_name=sample, force_cpu=force_cpu, dry_run=False,
-            )
+            with timing.phase(tfile, f"registration ({cfg.registration.mode})", where) as subs:
+                out["registration"] = run_registration_stage(
+                    cfg, sample_name=sample, force_cpu=force_cpu, dry_run=False,
+                )
+                subs += _registration_subphases(out["registration"])
     else:
         print("[orchestrator] Registration stage disabled (not in cfg.stages).")
 
+    if do_validation:
+        _phase("validation", "validation")
+        from .validation import run_validation_stage
+
+        # The vision run of this invocation; without vision, this date's run
+        # else the most recent one (as for registration).
+        vision_dir = (Path(out["vision"].get("run_dir", vision_dir_today))
+                      if do_vision else None)
+        if dry_run:
+            print("[orchestrator][dry-run] Would run validation stage.")
+            out["validation"] = {"dry_run": True}
+        else:
+            with timing.phase(tfile, "validation", where) as subs:
+                out["validation"] = run_validation_stage(cfg, vision_dir=vision_dir)
+                for m, res in (out["validation"] or {}).items():
+                    if isinstance(res, dict) and res.get("elapsed_s") is not None:
+                        subs.append({"name": f"{m} (phase {'1' if m == 'vision' else '2'})",
+                                     "seconds": res["elapsed_s"]})
+                    elif isinstance(res, dict) and "skipped" in res:
+                        subs.append({"name": f"{m}: skipped", "seconds": 0.0})
+
+    if tfile is not None:
+        try:
+            timing.write_xlsx(tdir, sample=sample, date=date)
+        except Exception as exc:
+            print(f"[timing] timing.xlsx not written: {exc}")
+
+    _phase("done", "full pipeline completed", ok=True)
     print("\n" + "=" * 68)
     print("SPECTRA FULL COMPLETED")
     print("=" * 68)
     print(f"  Sample        : {sample}")
     print(f"  Run date      : {date}")
+    print(f"  Model         : {model}")
     print(f"  Vision skipped: {out['skipped_vision']}")
     if "vision" in out and "run_dir" in out["vision"]:
         print(f"  Vision output : {out['vision']['run_dir']}")
     if "registration" in out:
         print(f"  Reg. output   : {cfg.registration.paths.output_dir}")
+    if "validation" in out and not dry_run:
+        from .validation import output_dir as _validation_dir
+        print(f"  Validation    : {_validation_dir(cfg).parent}")
     print("=" * 68)
 
     return out
@@ -601,6 +746,7 @@ __all__ = [
     "registration_output_dir",
     "resolve_unified_paths",
     "run_full",
+    "run_model",
     "run_registration_stage",
     "run_root",
     "run_vision_stage",
@@ -611,6 +757,7 @@ __all__ = [
     "vision_dir_complete",
     "vision_input_dir",
     "vision_mesh_path",
+    "registration_surface_name",
     "vision_output_dir",
     "vision_pose_dir",
     "vision_outputs_present",

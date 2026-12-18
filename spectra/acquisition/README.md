@@ -2,7 +2,7 @@
 
 ## Overview
 
-`acquire.py` acquires multi-view images of an ArUco-marked object using a Fairino FR5 robot equipped with a wrist-mounted Intel RealSense camera. The resulting dataset is intended for downstream 3D reconstruction pipelines such as MASt3R-SfM or VGGT.
+`acquire.py` acquires multi-view images of an ArUco-marked object using a Fairino FR5 robot equipped with a wrist-mounted camera: an Intel RealSense D456 or a Prosilica GC1020C (`acquisition.camera.type`, see `cameras.py`). The resulting dataset is intended for downstream 3D reconstruction pipelines such as MASt3R-SfM or VGGT.
 The acquisition strategy combines **offline viewpoint planning** with **online visual servoing**. Planned viewpoints provide complete geometric coverage of the object, while visual servoing compensates for calibration inaccuracies, robot repeatability errors and small perception errors before each image is captured.
 
 ## Design Principle
@@ -139,21 +139,23 @@ The most relevant parameters are:
 # Commands
 
 Run from the **repo root** (paths are resolved from the cwd, exactly like `spectra vision`).
-The script is standalone: it does not import the `spectra` package (no torch/MASt3R needed on the robot PC).
+`acquire.py` is a library (entry point `run()`), called by the `spectra` CLI; it imports no
+torch / reconstruction model, so `uv sync --extra acquisition` is enough on the robot PC.
 
 ```bash
-python spectra/acquisition/acquire.py --verify
-python spectra/acquisition/acquire.py --dry-run
-python spectra/acquisition/acquire.py                      # sample_name from the config
-python spectra/acquisition/acquire.py --sample SB030       # override sample_name
-python spectra/acquisition/acquire.py --sample SB030 --overwrite
-python spectra/acquisition/acquire.py --reset
+uv run spectra acquire verify
+uv run spectra acquire preview                       # = the old --dry-run
+uv run spectra acquire                               # sample_name from the config
+uv run spectra acquire --sample SB030                # override sample_name
+uv run spectra acquire --sample SB030 --overwrite
+uv run spectra acquire live                          # camera only (focus), no robot
+uv run spectra acquire reset
 ```
 
 Recommended workflow:
 
-1. Run `--verify` after changing camera intrinsics, hand-eye calibration, Euler convention or marker size.
-2. Run `--dry-run` to validate viewpoint generation.
+1. Run `verify` after changing camera intrinsics, hand-eye calibration, Euler convention or marker size.
+2. Run `preview` to validate viewpoint generation.
 3. Execute the complete acquisition.
 
 ---
@@ -175,13 +177,16 @@ depth/  manifest.json  SHA256SUMS  _discarded/     (not read by Vision)
 ```
 
   Vision composes `T_world_cam = T_world_flange @ camera2ee`, so the hand-eye is applied once.
-- **Intrinsics**: by default the RealSense factory intrinsics of the running color
-  stream (always matching `camera.width/height`). Set `acquisition.camera.intrinsics`
+- **Intrinsics**: RealSense: by default the factory intrinsics of the running color
+  stream (always matching its width/height). Set `acquisition.camera.realsense.intrinsics`
   to override them with a calibration JSON (K, D), e.g.
   `DATA/camera_calibration/output/intrinsics/intrinsics_opencv.json` from
   `spectra calibrate --modality intrinsics`. The override
   is rejected if it is more than 5% off the factory values (calibrated at another
-  resolution). The source is recorded in `camera_parameters/intrinsics_source.json`.
+  resolution). GC1020C: no factory intrinsics, so its own calibration
+  (`DATA/camera_calibration_gc1020c/output/intrinsics/intrinsics_opencv.json`, or
+  `acquisition.camera.gc1020c.intrinsics`) is required and must match its resolution.
+  The source is recorded in `camera_parameters/intrinsics_source.json`.
 - **Image/pose pairing**: each shot is saved as a pair (image + pose) or not at all. At the end
   (also after Ctrl-C) every `img_NNNN` is checked against `pose_NNNN` and vice versa; orphans and
   unreadable poses are moved to `_discarded/`, then the counts/indices are verified and SHA-256
@@ -191,7 +196,7 @@ depth/  manifest.json  SHA256SUMS  _discarded/     (not read by Vision)
 ---
 
 # Verification Mode
-`--verify` performs a complete consistency check without moving the robot.
+`verify` performs a complete consistency check without moving the robot.
 It verifies:
 
 - consistency between `GetForwardKin` and `GetActualTCPPose`;

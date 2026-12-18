@@ -1,0 +1,24 @@
+# Kept images: 20/21
+# Flipped origin: 0
+
+OK        img0001.png  
+OK        img0002.png  
+OK        img0003.png  
+OK        img0005.png  
+OK        img0006.png  
+OK        img0007.png  
+OUTLIER   img0009.png  
+OK        img0010.png  
+OK        img0011.png  
+OK        img0012.png  
+OK        img0013.png  
+OK        img0016.png  
+OK        img0017.png  
+OK        img0018.png  
+OK        img0019.png  
+OK        img0020.png  
+OK        img0021.png  
+OK        img0024.png  
+OK        img0026.png  
+OK        img0029.png  
+OK        img0030.png  

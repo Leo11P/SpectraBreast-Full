@@ -2,7 +2,7 @@
 
 This module exposes three top-level dataclasses:
 
-- :class:`VisionConfig`        — MASt3R-SfM + ArUco 3D reconstruction (legacy
+- :class:`VisionConfig`        — 3D reconstruction (``vision.backend``) + ArUco (legacy
                                  ``ReconstructionConfig``, kept as an alias for
                                  backward compatibility).
 - :class:`RegistrationConfig`  — HSI→mesh registration + spectral point cloud.
@@ -87,7 +87,7 @@ class RegistrationPaths(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hsi_hdr:      Optional[Path] = None
-    mesh:         Optional[Path] = None
+    mesh:         Optional[Path] = None     # the 3D surface: mesh or point cloud (see `source`)
     aruco_json:   Optional[Path] = None
     liveview_png: Optional[Path] = None
     output_dir:   Optional[Path] = None
@@ -202,10 +202,11 @@ class RegistrationBatch(BaseModel):
     Batch discovery scans ``data_root/input_registration/`` for every
     ``<sample>/<sample>_raw.hdr`` — the same stage-first layout used by
     ``single`` / ``roi`` / ``sweep``. Mesh and ArUco JSON come from that
-    sample's vision run under ``results_root/<dd-mm-yyyy>/<sample>/vision/``.
+    sample's vision run under ``results_root/<dd-mm-yyyy>/<sample>/<model>/vision/``
+    (model = ``vision.backend`` + variant, e.g. ``mast3r-sfm``).
     Per-sample output goes to
-    ``results_root/<dd-mm-yyyy>/<sample>/registration/``; the aggregate Excel
-    goes to ``results_root/<dd-mm-yyyy>/_batch/batch_summary.xlsx``.
+    ``results_root/<dd-mm-yyyy>/<sample>/<model>/registration/``; the aggregate
+    Excel goes to ``results_root/<dd-mm-yyyy>/_batch/<model>/batch_summary.xlsx``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -235,12 +236,36 @@ class RegistrationSweep(BaseModel):
         return value
 
 
+class RegistrationPnP(BaseModel):
+    """PnP registration with the HSI camera intrinsics, ALWAYS computed alongside
+    the homography (outputs with a ``_pnp`` suffix). Skipped with a warning
+    when the intrinsics file is missing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # null → the output of `spectra calibrate hsi` (calibration.hsi.output_dir,
+    # default <data_root>/HSI_calibration/output/intrinsics/intrinsics_opencv.json)
+    intrinsics: Optional[Path] = None
+    ransac_reproj_px: float = Field(default=3.0, gt=0.0)    # solvePnPRansac, >= 2 markers
+    refine: bool = True                                      # Levenberg-Marquardt after the solve
+    occlusion_tol_mm: float = Field(default=1.0, ge=0.0)    # z-buffer tolerance
+    max_view_angle_deg: float = Field(default=85.0, gt=0.0, le=180.0)  # drop grazing points
+    save_pointcloud: bool = True                             # spectral_pointcloud_<sample>_pnp.*
+
+
 class RegistrationConfig(BaseModel):
     """Top-level registration config (HSI→mesh + spectral point cloud)."""
 
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["single", "roi", "batch", "sweep"] = "single"
+    # What the HSI is registered on: surface_mesh.ply (mesh) | cloud.ply (cloud).
+    # Picks the file `paths.mesh` is derived from when it is null; the loader
+    # tells the two apart by content (faces or not).
+    source: Literal["mesh", "cloud"] = "mesh"
+    # 3D lookup on the render (region mapping, reported 3D error): fixed by the
+    # config, no longer the one with the lower marker error.
+    lookup: Literal["bilinear", "bicubic"] = "bilinear"
     paths:       RegistrationPaths       = Field(default_factory=RegistrationPaths)
     detection:   RegistrationDetection   = Field(default_factory=RegistrationDetection)
     roi:         RegistrationRoiAlign    = Field(default_factory=RegistrationRoiAlign)
@@ -248,6 +273,7 @@ class RegistrationConfig(BaseModel):
     pointcloud:  RegistrationPointcloud  = Field(default_factory=RegistrationPointcloud)
     export:      RegistrationExport      = Field(default_factory=RegistrationExport)
     rerun:       RegistrationRerun       = Field(default_factory=RegistrationRerun)
+    pnp:         RegistrationPnP         = Field(default_factory=RegistrationPnP)
     batch:       RegistrationBatch       = Field(default_factory=RegistrationBatch)
     sweep:       RegistrationSweep       = Field(default_factory=RegistrationSweep)
 
@@ -274,7 +300,8 @@ class RegistrationConfig(BaseModel):
 # =============================================================================
 # Calibration — hand-eye + intrinsics of the robot camera (spectra calibrate).
 # Robot / camera stream are NOT repeated: they come from acquisition.robot and
-# acquisition.camera. Data layout is fixed: <data_root>/camera_calibration/.
+# acquisition.camera. Data layout is fixed: <data_root>/camera_calibration/
+# (RealSense) or <data_root>/camera_calibration_<type>/ (acquisition.camera.type).
 # =============================================================================
 
 class CalibrationBoard(BaseModel):
@@ -310,8 +337,9 @@ class CalibrationHandEye(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     method: Literal["PARK", "TSAI", "HORAUD", "ANDREFF", "DANIILIDIS"] = "PARK"
-    outlier_sigma: float = Field(default=0.5, ge=0.0)
-    max_reproj_err_px: float = Field(default=0.4, gt=0.0)
+    outlier_sigma: float = Field(default=2.5, ge=0.0)
+    max_reproj_err_px: float = Field(default=1.0, gt=0.0)
+    refine: bool = True                          # joint reprojection refinement after the closed-form solve
     only_images: List[str] = Field(default_factory=list)
 
 
@@ -343,6 +371,89 @@ class CalibrationCamera(BaseModel):
     white_balance: Optional[float] = None
 
 
+class HsiChessboard(BaseModel):
+    """Plain chessboard for the hyperspectral-camera intrinsics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    folder: str = "Chessboard"                   # relative to calibration.hsi.data_dir
+    inner_corners: List[int] = Field(default_factory=lambda: [7, 4])   # (columns, rows)
+    square_size_mm: float = Field(default=10.0, gt=0.0)
+
+    @field_validator("inner_corners")
+    @classmethod
+    def _two_sizes(cls, value: List[int]) -> List[int]:
+        if len(value) != 2 or min(value) < 2:
+            raise ValueError(f"calibration.hsi.chessboard.inner_corners must be [cols, rows] "
+                             f"of inner corners (>= 2), got {value!r}")
+        return value
+
+
+class HsiCharuco(BaseModel):
+    """ChArUco board for the hyperspectral-camera intrinsics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    folder: str = "Aruco"                        # relative to calibration.hsi.data_dir
+    squares: List[int] = Field(default_factory=lambda: [8, 5])   # SQUARES (columns, rows)
+    square_size_mm: float = Field(default=15.0, gt=0.0)
+    marker_size_mm: float = Field(default=9.45, gt=0.0)
+    dictionary: str = "DICT_4X4_50"              # any cv2.aruco.DICT_* name
+    legacy_pattern: bool = False                 # boards made with OpenCV < 4.6, even rows
+    min_corners: int = Field(default=6, ge=4)    # views with fewer ChArUco corners are skipped
+
+    @field_validator("squares")
+    @classmethod
+    def _two_sizes(cls, value: List[int]) -> List[int]:
+        if len(value) != 2 or min(value) < 2:
+            raise ValueError(f"calibration.hsi.charuco.squares must be [cols, rows] "
+                             f"of squares (>= 2), got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _marker_fits(self) -> "HsiCharuco":
+        if self.marker_size_mm >= self.square_size_mm:
+            raise ValueError("calibration.hsi.charuco.marker_size_mm must be smaller than "
+                             "square_size_mm")
+        return self
+
+
+class CalibrationProbe(BaseModel):
+    """Probe tip (TCP) by pivoting the flat face in a fixed conical seat:
+    `spectra calibrate probe`. The pivot is on the axis, tip_radius_mm *
+    tan(cone_half_angle_deg) behind the centre of the face."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tip_radius_mm: Optional[float] = Field(default=None, gt=0.0)    # MEASURED, needed to calibrate
+    cone_half_angle_deg: float = Field(default=45.0, gt=0.0, lt=90.0)
+    max_tilt_deg: float = Field(default=20.0, gt=0.0)
+    min_tilt_span_deg: float = Field(default=30.0, ge=0.0)
+    n_poses: int = Field(default=20, ge=1)
+    outlier_sigma: float = Field(default=2.5, ge=0.0)
+    max_cad_diff_mm: float = Field(default=3.0, gt=0.0)
+    sessions: List[str] = Field(default_factory=list)              # input/ sub-folders; empty = all
+
+
+class CalibrationHsi(BaseModel):
+    """Intrinsics of the hyperspectral camera from still images (no robot):
+    `spectra calibrate hsi`. Both boards are calibrated; the lower RMS wins."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    data_dir: Optional[str] = None               # null -> <data_root>/HSI_calibration
+    output_dir: Optional[str] = None             # null -> <data_dir>/output/intrinsics
+    min_views_warn: int = Field(default=10, ge=1)
+    # a board whose fx / fy std exceeds this % of f is rejected (not saved)
+    max_focal_std_pct: float = Field(default=2.0, gt=0.0)
+    # cv2.calibrateCamera flags without the CALIB_ prefix, e.g. [FIX_K3, ZERO_TANGENT_DIST]
+    flags: List[str] = Field(default_factory=list)
+    chessboard: HsiChessboard = Field(default_factory=HsiChessboard)
+    charuco:    HsiCharuco    = Field(default_factory=HsiCharuco)
+
+
 class CalibrationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -352,11 +463,156 @@ class CalibrationConfig(BaseModel):
     acquisition: CalibrationAcquisition = Field(default_factory=CalibrationAcquisition)
     validation:  CalibrationValidation  = Field(default_factory=CalibrationValidation)
     camera:      CalibrationCamera      = Field(default_factory=CalibrationCamera)
+    hsi:         CalibrationHsi         = Field(default_factory=CalibrationHsi)
+    probe:       CalibrationProbe       = Field(default_factory=CalibrationProbe)
 
 
 # =============================================================================
 # Mufasa — where vision / registration run.
 # =============================================================================
+
+# =============================================================================
+# Validation (spectra validate) — ground-truth phantoms, protocol phase 1 (vision)
+# and phase 2 (registration).
+# Data layout is fixed: <data_root>/validation/ (marker table + STL assemblies).
+# =============================================================================
+
+class ValidationPhantom(BaseModel):
+    """One phantom: the STL of the cassette with this phantom in the recess
+    (CAD frame, mm, Z up), in <data_root>/validation/."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stl: str
+    #: XY box [xmin, xmax, ymin, ymax] of the evaluated region, CAD frame (mm).
+    #: null = the STL above the marker plane + validation.vision.roi_margin_mm.
+    roi_mm: Optional[List[float]] = None
+
+    @field_validator("roi_mm")
+    @classmethod
+    def _box(cls, v):
+        if v is not None and (len(v) != 4 or v[0] >= v[1] or v[2] >= v[3]):
+            raise ValueError(f"roi_mm must be [xmin, xmax, ymin, ymax], got {v}")
+        return v
+
+
+class ValidationICP(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    max_corr_mm: float = Field(default=2.0, gt=0.0)    # pairs farther than this are ignored
+    iters: int = Field(default=50, ge=1)
+    #: Only the reconstruction less steep than this (deg from horizontal) drives
+    #: ICP: the height-field walls would bias it. null = all of it.
+    max_slope_deg: Optional[float] = Field(default=60.0, gt=0.0, le=90.0)
+
+
+class ValidationFiducials(BaseModel):
+    """Per-bersaglio error (validation/fiducials.py): the bersagli, holes of the
+    phantom STL, looked for in the photos of the vision run near their expected
+    position, then hit on the reconstructed mesh."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    #: bright = bersaglio lighter than the phantom (white on black) | dark.
+    polarity: Literal["bright", "dark"] = "bright"
+    #: around the expected position; capped at 45% of the smallest spacing between bersagli
+    search_radius_mm: float = Field(default=3.0, gt=0.0)
+    max_view_angle_deg: float = Field(default=60.0, gt=0.0, lt=90.0)   # view vs hole axis
+    min_contrast: float = Field(default=20.0, ge=0.0)          # spot peak - background, grey 0-255
+    outlier_mm: float = Field(default=1.0, gt=0.0)             # views this far from the median: dropped
+    min_views: int = Field(default=2, ge=1)
+    save_sheet: bool = True                                    # fiducials.png
+
+
+class ValidationVision(BaseModel):
+    """Phase 1: the reconstruction against the phantom STL."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["mesh", "cloud"] = "mesh"     # surface_mesh.ply (what registration uses) | cloud.ply
+    primary: Literal["frame", "kabsch", "icp"] = "icp"
+    sample_spacing_mm: float = Field(default=0.25, gt=0.0)
+    roi_margin_mm: float = Field(default=5.0, ge=0.0)
+    occluder_margin_mm: float = Field(default=20.0, ge=0.0)
+    icp: ValidationICP = Field(default_factory=ValidationICP)
+    thresholds_mm: List[float] = Field(default_factory=lambda: [1.0, 2.0])
+    height_bin_mm: float = Field(default=2.0, gt=0.0)
+    visibility_tol_mm: float = Field(default=1.0, ge=0.0)
+    error_map_max_mm: float = Field(default=2.0, gt=0.0)
+    save_error_map: bool = True
+    save_rrd: bool = True
+    fiducials: ValidationFiducials = Field(default_factory=ValidationFiducials)
+
+
+class ValidationRegistrationThresholds(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reproj_px: float = Field(default=2.0, gt=0.0)    # information only (no longer a check)
+    tre_mm: float = Field(default=1.5, gt=0.0)       # check: mean 3D error (TRE, bersagli vs RGB)
+
+
+class ValidationRegistrationTargets(BaseModel):
+    """The bersagli of the phantom found in the HSI image (validation/targets.py):
+    registration error above the marker plane (parallax), against their CAD
+    position moved to the output frame by the markers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    #: bright = bersaglio lighter than the phantom in the HSI image | dark.
+    polarity: Literal["bright", "dark"] = "bright"
+    #: around the predicted pixel; capped at 45% of the smallest spacing between bersagli
+    search_radius_mm: float = Field(default=6.0, gt=0.0)
+    min_contrast: float = Field(default=20.0, ge=0.0)   # spot peak - background, grey 0-255
+    #: only holes whose axis is within this angle of Z (the HSI camera looks from above;
+    #: the phantoms have bersagli on faces inclined up to ~75 deg)
+    max_axis_tilt_deg: float = Field(default=80.0, gt=0.0, lt=90.0)
+
+
+class ValidationRegistration(BaseModel):
+    """Phase 2: the HSI -> 3D registration, leave-one-marker-out against the
+    marker corners reconstructed by vision (validation/registration.py). The
+    inputs and render / detection settings are those of `registration:`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Markers the homography is fitted on, at least (hold-out needs one more).
+    min_fit_markers: int = Field(default=3, ge=1)
+    #: 3D lookup on the render: bicubic (bilinear where the 4x4 is incomplete) | bilinear.
+    lookup: Literal["bicubic", "bilinear"] = "bilinear"
+    thresholds: ValidationRegistrationThresholds = Field(
+        default_factory=ValidationRegistrationThresholds)
+    save_overlay: bool = True                       # overlay.png
+    targets: ValidationRegistrationTargets = Field(default_factory=ValidationRegistrationTargets)
+
+
+class ValidationConfig(BaseModel):
+    """``validation:`` section (spectra validate, stage ``validation``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixture_table: str = "Tabella_marker_cassetta.xlsx"
+    phantoms: dict[str, ValidationPhantom] = Field(default_factory=dict)
+    #: sample_name -> phantom, for samples not named as sample_pattern.
+    cases: dict[str, str] = Field(default_factory=dict)
+    #: Groups phantom (required), pose, rep: pose/rep pair the same case across models.
+    sample_pattern: str = r"^(?P<phantom>[^_]+)_(?P<pose>[^_]+)_(?P<rep>[^_]+)$"
+    #: Name of the reconstruction model in the summary; null = backend + pipeline variant.
+    model_label: Optional[str] = None
+    vision: ValidationVision = Field(default_factory=ValidationVision)
+    registration: ValidationRegistration = Field(default_factory=ValidationRegistration)
+
+    @field_validator("sample_pattern")
+    @classmethod
+    def _pattern(cls, v: str) -> str:
+        import re
+
+        if "phantom" not in re.compile(v).groupindex:
+            raise ValueError("validation.sample_pattern needs a (?P<phantom>...) group")
+        return v
+
 
 class MufasaConfig(BaseModel):
     """``mufasa:`` section: run vision / registration on this PC or on Mufasa.
@@ -388,10 +644,15 @@ class MufasaConfig(BaseModel):
     wait: bool = True
     poll_s: int = Field(default=20, ge=1)
     pull_results: bool = True
-    #: Downloaded after the job, relative to RESULTS/<date>/<sample>/ on Mufasa
-    #: ("dir/glob"); everything else stays on Mufasa.
+    #: The download runs in a process detached from the terminal: closing it
+    #: does not stop it (needs ssh_key_path). false: downloaded by this terminal.
+    detach_pull: bool = True
+    #: Downloaded after the job, relative to RESULTS/<date>/<sample>/<model>/ on Mufasa
+    #: ("dir/glob"); everything else stays on Mufasa. validation/timing/* always.
     pull_patterns: List[str] = Field(default_factory=lambda: [
-        "registration/*.xlsx", "registration/*.rrd", "registration/*.rbl"])
+        "registration/*.xlsx", "registration/*.rrd", "registration/*.rbl",
+        "validation/vision/*", "validation/registration/*", "validation/timing/*",
+        "vision/rerun/*.rrd"])
 
     @model_validator(mode="after")
     def _required_when_enabled(self) -> "MufasaConfig":
@@ -401,6 +662,37 @@ class MufasaConfig(BaseModel):
             if missing:
                 raise ValueError(f"mufasa.enabled=true needs mufasa.{missing} to be set.")
         return self
+
+
+class SimbaConfig(BaseModel):
+    """``simba:`` section: the GPU workstation on the robot-cell switch, the
+    successor of Mufasa. ``enabled: true`` → vision / registration / validation
+    run there (``spectra/acquisition/remote.py``, no SLURM: a detached job, one
+    at a time). The TUI shows how it is reached whenever the section exists:
+    ``hosts`` in order (cell LAN, then mDNS), then ``tailscale_host``. simba has
+    no internet: this PC's code is mirrored to ``repo_dir`` before each job and
+    run with the model environments of ``env_dir`` (built there by Setup_env.sh)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False                       # run vision / registration there
+    hosts: List[str] = Field(default_factory=lambda: ["192.168.50.1", "simba.local"])
+    tailscale_host: Optional[str] = None        # e.g. "simba" (MagicDNS), fallback
+    port: int = Field(default=22, ge=1, le=65535)
+    user: Optional[str] = "spectra"
+    ssh_key_path: Optional[str] = None          # None = ~/.ssh/id_* and the ssh agent
+    repo_dir: str = "/home/spectra/SpectraBreast-run"     # code (synced) + DATA/ RESULTS/
+    env_dir: str = "/home/spectra/Desktop/SpectraBreast-Full"  # .venv-* + mast3r/ pow3r/
+    sync_code: bool = True                      # mirror spectra/ before each job
+    hf_offline: bool = True                     # weights from ~/.cache/huggingface only
+    wait: bool = True
+    poll_s: int = Field(default=10, ge=1)
+    pull_results: bool = True
+    detach_pull: bool = True
+    pull_patterns: List[str] = Field(default_factory=lambda: [
+        "registration/*.xlsx", "registration/*.rrd", "registration/*.rbl",
+        "validation/vision/*", "validation/registration/*", "validation/timing/*",
+        "vision/rerun/*.rrd"])
 
 
 # =============================================================================
@@ -423,13 +715,13 @@ class UnifiedConfig(BaseModel):
     data_root: Path = Path("DATA")
     results_root: Path = Path("RESULTS")
     #: Run-date folder inserted between ``results_root`` and ``sample_name``:
-    #: ``RESULTS/<dd-mm-yyyy>/<sample>/{vision,registration}``. ``None`` means
+    #: ``RESULTS/<dd-mm-yyyy>/<sample>/<model>/{vision,registration}``. ``None`` means
     #: today. Pin an older date to re-run registration against that day's
     #: vision outputs.
     results_date: Optional[str] = None
     #: Stages run by ``spectra full``. "acquisition" (robot, always on this
     #: PC) is opt-in so a config without it never moves the robot.
-    stages: List[Literal["acquisition", "vision", "registration"]] = Field(
+    stages: List[Literal["acquisition", "vision", "registration", "validation"]] = Field(
         default_factory=lambda: ["vision", "registration"],
     )
 
@@ -443,8 +735,12 @@ class UnifiedConfig(BaseModel):
     acquisition:  Optional[dict[str, Any]] = None
     #: Where vision / registration run (this PC or Mufasa). ``None`` = this PC.
     mufasa:       Optional[MufasaConfig] = None
+    #: GPU workstation on the cell switch (successor of Mufasa).
+    simba:        Optional[SimbaConfig] = None
     #: Hand-eye + intrinsics calibration of the robot camera (spectra calibrate).
     calibration:  Optional[CalibrationConfig] = None
+    #: Validation against ground-truth phantoms (spectra validate, stage "validation").
+    validation:   Optional[ValidationConfig] = None
 
     @field_validator("results_date")
     @classmethod
@@ -463,7 +759,14 @@ class UnifiedConfig(BaseModel):
     @model_validator(mode="after")
     def _check_stages_and_sections(self) -> "UnifiedConfig":
         if not self.stages:
-            raise ValueError("stages must list at least one of acquisition / vision / registration.")
+            raise ValueError("stages must list at least one of acquisition / vision / "
+                             "registration / validation.")
+        if "validation" in self.stages and self.validation is None:
+            raise ValueError("stages contains 'validation' but the config has no `validation:` section.")
+        if (self.simba is not None and self.simba.enabled
+                and self.mufasa is not None and self.mufasa.enabled):
+            raise ValueError("simba.enabled and mufasa.enabled are both true: pick one "
+                             "(Mufasa is deprecated).")
         if isinstance(self.acquisition, dict) and "remote" in self.acquisition:
             raise ValueError(
                 "acquisition.remote has moved to the top-level `mufasa:` section "

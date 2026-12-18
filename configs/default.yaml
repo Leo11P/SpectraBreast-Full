@@ -18,17 +18,27 @@
 #   When several `<sample>_*` vision folders exist, the suffix containing
 #   "iphone" wins; otherwise the first alphabetically.
 #
-#   Outputs — grouped by run date, then by sample.
+#   Outputs — grouped by run date, then by sample, then by reconstruction
+#   model (<model> = vision.backend + variant, e.g. mast3r-sfm, mast3r-dense).
+#   Registration and validation use the vision run of the model set here.
 #
-#     RESULTS/<dd-mm-yyyy>/<sample>/vision/
-#     RESULTS/<dd-mm-yyyy>/<sample>/registration/
-#     RESULTS/<dd-mm-yyyy>/_batch/batch_summary.xlsx
+#     RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/
+#     RESULTS/<dd-mm-yyyy>/<sample>/<model>/registration/
+#     RESULTS/<dd-mm-yyyy>/<sample>/<model>/validation/
+#     RESULTS/<dd-mm-yyyy>/_batch/<model>/batch_summary.xlsx
 #
-#   Camera calibration (`spectra calibrate`, robot PC) — fixed layout.
+#   Camera calibration (`spectra calibrate`, robot PC) — fixed layout, one
+#   folder per camera (acquisition.camera.type).
 #
-#     DATA/camera_calibration/
+#     DATA/camera_calibration/               RealSense
+#     DATA/camera_calibration_gc1020c/       Prosilica GC1020C
 #       input/{calibration,validation}/      imgXXXX.png + posaXXXX.txt
 #       output/{calibration,intrinsics,validation}/
+#
+#   Probe tip calibration (`spectra calibrate probe`, robot PC)
+#
+#     DATA/probe_calibration/input/<YYYYmmdd_HHMMSS>/posaXXXX.txt
+#     DATA/probe_calibration/output/tcp.json
 #
 #   Re-running any command on the same day OVERWRITES that day's stage folder.
 #
@@ -50,7 +60,7 @@
 
 # Sample being processed. Drives every auto-derived path — spell it exactly as
 # the folder names under DATA/.
-sample_name: "SAMPLE2"
+sample_name: "T3_P1_R2"
 
 # Roots that drive default path resolution. Relative (from cwd) or absolute.
 data_root:    "DATA"
@@ -62,19 +72,56 @@ results_root: "RESULTS"
 results_date: null
 
 # Which stage(s) `spectra full` runs, in this order:
-#   acquisition  : robot + RealSense, always on THIS PC (`acquisition:` section)
+#   acquisition  : robot + RealSensse, always on THIS PC (`acquisition:` section)
 #   vision       : MASt3R-SfM + ArUco ─┐ on this PC, or on Mufasa when
 #   registration : HSI → mesh          ─┘ mufasa.enabled is true (see below)
 # Drop "acquisition" to re-run vision/registration on a sample already acquired
 # (or: --set stages=[vision,registration]). The standalone sub-commands
 # `spectra vision` and `spectra registration` ignore this list.
-stages: ["acquisition", "vision", "registration"]
+stages: #["acquisition", "vision"] 
+        #["validation"] 
+        #["acquisition", "vision", "validation"]
+        ["vision","validation"]
 
 
 
 
 # =============================================================================
-# MUFASA (BioHPC cluster, SLURM) — where vision and registration run
+# SIMBA (GPU workstation on the cell switch) — where vision and registration run
+# =============================================================================
+# enabled: true  → `spectra vision`, `spectra registration` and the vision /
+#                  registration stages of `spectra full` run on simba: inputs
+#                  are uploaded (only what changed), a job runs there (one at a
+#                  time), pull_patterns come back. Network: spectra/scripts/simba_setup.sh
+#                  (on simba) + spectra/scripts/net_up.sh (here). Check: python -m spectra.simba
+# simba.enabled and mufasa.enabled both false → everything runs on this PC.
+simba:                               # GPU workstation on the cell switch (successor of Mufasa)
+  enabled: true                      # vision / registration / validation run there
+  hosts: ["192.168.50.1", "simba.local"]   # tried in order: cell LAN, then mDNS (IPv6 link-local ok)
+  tailscale_host: null               # fallback once the tailnet is up, e.g. "simba"
+  port: 22
+  user: "spectra"
+  ssh_key_path: null                 # per PC; null = ~/.ssh/id_* + ssh agent
+  repo_dir: "/home/spectra/SpectraBreast-run"          # this PC's code is mirrored here before each job; DATA/ RESULTS/ too
+  env_dir: "/home/spectra/Desktop/SpectraBreast-Full"  # model envs (.venv-*, Setup_env.sh) + mast3r/ pow3r/ clones
+  sync_code: true
+  hf_offline: true                   # no internet on simba: weights from its HF cache only
+  wait: true
+  poll_s: 10
+  pull_results: true
+  detach_pull: true
+  pull_patterns:                     # relative to RESULTS/<dd-mm-yyyy>/<sample>/<model>/
+    - "registration/*.xlsx"
+    - "registration/*.rrd"
+    - "registration/*.rbl"
+    - "validation/vision/*"
+    - "validation/registration/*"
+    - "validation/timing/*"
+    - "vision/rerun/*.rrd"
+
+
+# =============================================================================
+# MUFASA (BioHPC cluster, SLURM) — DEPRECATED, replaced by simba
 # =============================================================================
 # enabled: true  → `spectra vision`, `spectra registration` and the vision /
 #                  registration stages of `spectra full` do NOT run on this PC:
@@ -86,15 +133,15 @@ stages: ["acquisition", "vision", "registration"]
 #   <repo_dir>/DATA/input_{vision,registration}/<sample>/   inputs, by sample name:
 #       only what is missing or changed is uploaded; an HSI cube already on
 #       Mufasa is used even if it is not on this PC
-#   <repo_dir>/RESULTS/<dd-mm-yyyy>/<sample>/{vision,registration,_job}/
-# Only pull_patterns come back here (RESULTS/<dd-mm-yyyy>/<sample>/).
+#   <repo_dir>/RESULTS/<dd-mm-yyyy>/<sample>/<model>/{vision,registration,validation,_job}/
+# Only pull_patterns come back here (RESULTS/<dd-mm-yyyy>/<sample>/<model>/).
 # Needs: this PC on the Polimi LAN/VPN, an SSH key on Mufasa, `paramiko`.
-mufasa:
-  enabled: true
+mufasa:                              # DEPRECATED: replaced by simba (above)
+  enabled: false
   host: "10.79.23.96"                # Mufasa login server
   port: 22
   user: "lpassoni"
-  ssh_key_path: 'C:\Users\leolu\.ssh\id_spectra_mufasa'   # null = ask for the password
+  ssh_key_path: '~/.ssh/id_spectra_mufasa'   # per PC: ~ = your home (C:\Users\<you> on Windows); null = ask for the password
   repo_dir: "/home/lpassoni/SpectraBreast-Full"    # cloned + Setup_env.sh done
   # dir with sbatch/squeue/sacct (non-interactive SSH does not load it): `which sbatch`
   slurm_bin_dirs: ["/opt/shared/sw/amd/gcc-13.3.0/slurm-25.05.4/bin"]
@@ -108,10 +155,16 @@ mufasa:
   wait: true                         # wait for the job to finish ...
   poll_s: 20
   pull_results: true                 # ... and download pull_patterns:
-  pull_patterns:                     # relative to RESULTS/<dd-mm-yyyy>/<sample>/
+  detach_pull: true                  # download in a background process: closing the terminal does not stop it (needs ssh_key_path)
+  pull_patterns:                     # relative to RESULTS/<dd-mm-yyyy>/<sample>/<model>/
     - "registration/*.xlsx"          # error / timing reports
     - "registration/*.rrd"           # spectral point cloud for Rerun (registration.rerun)
     - "registration/*.rbl"           # its layout
+    - "validation/vision/*"          # spectra validate: metrics, error map, Rerun
+    - "validation/registration/*"    # phase 2: metrics, overlay + the registration Excel reports
+    - "validation/timing/*"          # timing of the whole run (always downloaded)
+    - "vision/*"
+    - "vision/rerun/*.rrd"           # vision recording: "Open results in Rerun" in the TUI
 
 
 
@@ -121,7 +174,7 @@ mufasa:
 # ACQUISITION (Fairino FR5 + RealSense, visual servoing)
 # =============================================================================
 # Used only by the acquisition (`spectra acquire`, the "acquisition" stage of
-# `spectra full`, `python spectra/acquisition/acquire.py`), always on the robot
+# `spectra full`), always on the robot
 # PC. Vision and registration ignore this section.
 #
 # Output: written straight into the folder Vision reads from, i.e.
@@ -140,8 +193,8 @@ acquisition:
     ip: "192.168.58.2"
     tool: 0            # 0 = flangia nuda (la hand-eye e' riferita alla flangia)
     user: 0
-    vel: 10           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
-    dwell_s: 2.5       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
+    vel: 50           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
+    dwell_s: 1.0       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
                        # confermato la posa centrata (riduce il motion blur)
     pointing_gate_deg: 15   # se alla 1a posa l'asse ottico e' oltre X deg dal
                             # centroide -> ABORT (catena non corretta)
@@ -149,39 +202,92 @@ acquisition:
     # 'AUTO' e' inaffidabile vicino al gimbal lock (determinala con --verify).
     euler_order: ZYX
 
+  # Smoothing of the joint trajectories between poses (also used by the TUI
+  # Robot tab's "Go to"). Smoothest by default.
+  motion:
+    smooth: true             # jerk-limited S-curve MoveJ (controller PTP FIR filter)
+    max_acc_deg_s2: 120      # joint acceleration limit (deg/s^2): lower = gentler
+    max_jerk_deg_s3: 400     # joint jerk limit (deg/s^3): lower = smoother
+    blend_ms: 200            # round off the intermediate waypoints (pose above the
+                             # sample, detour) instead of stopping: 0..500, 0 = stop.
+                             # Photo poses always stop.
+
   camera:
-    width: 1280
-    height: 800
-    fps: 10
-    n_avg_frames: 5
-    # Intrinsics used for solvePnP and saved into camera_parameters/.
-    #   null (default): RealSense factory intrinsics of the running color stream
-    #                   (always matching width/height).
-    #   override      : a JSON with K and D, e.g. the output of
-    #                   `spectra calibrate --modality intrinsics`:
-    #                   DATA/camera_calibration/output/intrinsics/intrinsics_opencv.json
-    #                   Relative to the cwd. Aborts if it is >5% off the factory
-    #                   values (other resolution).
-    intrinsics: null
-    # MASTER depth: abilita lo STREAM depth della RealSense (allineato al color).
-    # Ogni layer decide col proprio 'depth:' se salvare la mappa depth.
-    depth: true
+    # Camera on the flange, one at a time: realsense (D456) | gc1020c (Prosilica
+    # GC1020C, through Vimba X). Each camera has its own intrinsics, hand-eye and
+    # collision box (its block below) and its own `spectra calibrate` data:
+    #   realsense -> DATA/camera_calibration/
+    #   gc1020c   -> DATA/camera_calibration_gc1020c/
+    # Keys at this level are shared; the same key in the selected block wins.
+    type: gc1020c
+    n_avg_frames: 3
 
-  hand_eye:
-    # T_cam2gripper 4x4 (rotation + translation in mm).
-    #   null      : the output of `spectra calibrate`,
-    #               DATA/camera_calibration/output/calibration/cam2gripper.txt
-    #   4x4 list  : used as written (e.g. to pin an older calibration)
-    T_cam2gripper: null
+    realsense:
+      width: 1280
+      height: 800
+      fps: 10
+      # Intrinsics used for solvePnP and saved into camera_parameters/.
+      #   null (default): RealSense factory intrinsics of the running color stream
+      #                   (always matching width/height).
+      #   override      : a JSON with K and D, e.g. the output of
+      #                   `spectra calibrate --modality intrinsics`:
+      #                   DATA/camera_calibration/output/intrinsics/intrinsics_opencv.json
+      #                   Relative to the cwd. Aborts if it is >5% off the factory
+      #                   values (other resolution).
+      intrinsics: null
+      # MASTER depth: abilita lo STREAM depth della RealSense (allineato al color).
+      # Ogni layer decide col proprio 'depth:' se salvare la mappa depth.
+      depth: true
+      # T_cam2gripper 4x4 (rotation + translation in mm).
+      #   null      : the output of `spectra calibrate`,
+      #               DATA/camera_calibration/output/calibration/cam2gripper.txt
+      #   4x4 list  : used as written (e.g. to pin an older calibration)
+      T_cam2gripper: null
+      # Ingombro fisico camera+adattatore (RealSense D456 + staffa): collisioni + viz.
+      camera_box:
+        length_mm: 124.0
+        width_mm: 26.0
+        height_mm: 29.0
+        support_extension_mm: 70.0
+        collision_margin_mm: 5.0
 
-
-  camera_box:
-    # Ingombro fisico camera+adattatore (RealSense D456 + staffa): collisioni + viz.
-    length_mm: 124.0
-    width_mm: 26.0
-    height_mm: 29.0
-    support_extension_mm: 70.0
-    collision_margin_mm: 5.0
+    gc1020c:
+      # Prosilica GC1020C (GigE Vision). Needs Vimba X on the robot PC and the PC's
+      # network adapter on the camera's subnet (README §1.7). Only one program at a
+      # time can stream from it: close Vimba X Viewer / arv-viewer first.
+      driver: auto           # auto | vimba (Vimba X, Win/Linux) | aravis (macOS); auto = vimba if vmbpy is installed
+      id: null               # IP (e.g. "192.168.1.121") or Vimba X camera ID; null = the only camera
+      width: 1024
+      height: 768
+      exposure_us: null      # null = auto exposure; a number = manual, in microseconds
+      gain_db: null          # null = auto gain; a number = manual, in dB
+      white_balance_auto: true
+      packet_size: null      # bytes; null = negotiated by the driver, 1500 on a USB-Ethernet adapter
+      pixel_format: null     # null = BGR8/RGB8 from the camera, else Bayer debayered on the PC
+      # If the camera disconnects (cable pulled, power lost) the acquisition waits
+      # up to this many seconds for it to come back and then resumes at the same
+      # pose; 0 = do not wait. Loss is detected after `frame_timeout_ms` (10 s) without frames.
+      reconnect_timeout_s: 600
+      # Live camera window DURING the acquisition (pose, phase, images saved, focus).
+      # Closing it does not stop the acquisition.
+      live_view: true
+      # No factory intrinsics. null = the OpenCV calibration of this camera,
+      # DATA/camera_calibration_gc1020c/output/intrinsics/intrinsics_opencv.json
+      # (`spectra calibrate --modality intrinsics`); or a JSON path with K and D.
+      intrinsics: null
+      # null = DATA/camera_calibration_gc1020c/output/calibration/cam2gripper.txt
+      T_cam2gripper: null
+      # Camera + lens + bracket envelope, in the camera frame (collisions + viz):
+      # length_mm along the image x axis, width_mm along y, height_mm along the
+      # optical axis centred on the camera origin, support_extension_mm behind it
+      # towards the flange, collision_margin_mm added on every side. TO MEASURE:
+      # acquisition and dry-run refuse to start while it is null.
+      camera_box: 
+        length_mm: 94.00
+        width_mm: 33.00
+        height_mm: 47.00
+        support_extension_mm: 35
+        collision_margin_mm: 5.0
 
   target:
     n_bootstrap_frames: 8      # frame aggregati (mediana per-marker) nel bootstrap
@@ -203,20 +309,34 @@ acquisition:
     tilt_step_deg: 4
     dist_frac: 0.06
 
+  # Sequential planning of the poses (acquire.py plan_sequence): each pose takes
+  # the IK solution nearest to the previous one, with the camera roll free within
+  # +-roll_range_deg (MASt3R is not rotation invariant: keep it small), and the
+  # path between poses is collision-checked before moving. When two poses cannot
+  # be joined, the arm changes configuration through a pose above the sample
+  # (camera looking down from via_heights_mm).
+  planning:
+    enable: true
+    roll_range_deg: 45
+    roll_step_deg: 15
+    roll_weight: 0.5           # 1 deg of roll costs as much as 0.5 deg of joint motion
+    via_heights_mm: [220, 280]
+
   servo:                       # ricentraggio closed-loop a ogni posa
     enable: true
-    pixel_tol: 40
-    max_iters: 5
-    vel: 15
-    min_markers: 2
-    damping: 0.6
+    pixel_tol: 30
+    max_iters: 10
+    vel: 10
+    min_markers: 3
+    damping: 0.6               # fraction of the re-pointing rotation applied per iteration
+    max_joint_step_deg: 30     # a correction needing more on a joint (posture flip) is not done
     settle_before_detect_s: 0.4
     detect_retries: 4
 
   collision:
     enable: true
     floor_margin_mm: 5
-    sample_tol_mm: [30, 30, 15]
+    sample_tol_mm: [30, 30, 20]
     path_samples: 12
     validate_tol_mm: 5.0
     validate_tol_deg: 1.5
@@ -227,43 +347,82 @@ acquisition:
     # floor_per_link_mm: {shoulder_link: 40}
     # repo_dir: null            # default: spectra/acquisition (URDF/mesh/collision_fr5)
 
+  # What is mounted on the flange: collision checks (collision_fr5 / collision_guard)
+  # and Rerun. One CAD STL per mount, in the CAD assembly frame (mm), in data_root/stl_dir.
+  # Cameras without CAD (RealSense D456) use acquisition.camera.<type>.camera_box,
+  # placed with the camera hand-eye. The camera of the mount must be
+  # acquisition.camera.type; a mount without camera (probe) cannot acquire photos.
+  end_effector:
+    mount: gc1020c+probe       # gc1020c | probe | gc1020c+probe | realsense | realsense+probe
+    stl_dir: STLcomponenti     # relative to data_root (DATA/STLcomponenti)
+    # CAD assembly frame -> robot flange (controller tool 0: origin at the centre of
+    # the flange face, Z out of the robot). In CAD coordinates: the flange centre on
+    # the connector's mounting face (centre of the 4 x M6 holes, PCD 50) and the CAD
+    # directions of the flange Z (towards probe tip / camera lens) and X axes.
+    cad_to_flange:
+      origin_mm: [465.05, 63.68, 285.31]
+      z_axis: [0, 0, 1]
+      x_axis: [0, -1, 0]       # from the GC1020C hand-eye of 2026-12 (lens axis within 3 mm); was [-1, 0, 0] for the previous hand-eye
+    margin_mm: 3.0             # meshes closer than this to a link = collision (0 = contact only)
+    ignore_links: [wrist3_link]   # the flange the connector is bolted to
+    probe_tip_cad_mm: [385.8, 57.3, 469.1]          # tip of Probe.stl (CAD) -> Rerun tip frame
+    gc1020c_lens_axis_cad_mm: [524.8, 63.7, 354.2]  # lens axis (CAD +Z): checked against the hand-eye
+    mounts:
+      gc1020c:         {camera: gc1020c, probe: false, meshes: ["Connector + GC1020C.stl"]}
+      probe:           {camera: null, probe: true, meshes: ["Connector + probe.stl"]}
+      gc1020c+probe:   {camera: gc1020c, probe: true, meshes: ["Connector + probe + GC1020C.stl"]}
+      # RealSense D456: no CAD, its camera_box (124 x 26 x 29 mm). How it mounts with the
+      # probe is not defined yet: realsense+probe = camera box + connector + probe (TO UPDATE).
+      realsense:       {camera: realsense, probe: false, camera_box: true}
+      realsense+probe: {camera: realsense, probe: true, camera_box: true, meshes: ["Connector + probe.stl"]}
+
   viz:
     enable: true
     prelude_s: 5.0
-    target_tol_mm: [30, 30, 15]
+    target_tol_mm: [30, 30, 20]
     poll_hz: 20
     frustum_len_m: 0.025
     memory_limit: "512MB"
-    show_floor: true
     show_camera_frame: true
     show_collision_boxes: true
     camera_pinhole_distance_m: 0.06
     # repo_dir: null            # default: spectra/acquisition
 
+  # `spectra acquire preview --offline`: the preview with NO robot and NO camera
+  # (URDF kinematics instead of the controller), to check the plan, the
+  # collisions and the end effector in Rerun. The sample is not seen: its
+  # position comes from here.
+  offline:
+    target_mm: null            # sample centre in robot base [x, y, z] mm; null = where the
+                               # optical axes of the latest acquisition meet
+    start_joints_deg: null     # start pose; null = camera straight above the target ...
+    start_height_mm: 250       # ... at this distance
+    flange_offset_mm: [0.0, 0.0, 99.7]   # URDF wrist3_link -> controller flange (measured)
+
   # tilt_deg: 0 = top-down, 90 = laterale. depth: salva o meno la depth per il layer.
   layers:
     - name: top_down
-      distance_mm: 150
-      tilt_deg: 20
-      n_poses: 4
+      distance_mm: 180
+      tilt_deg: 15
+      n_poses: 5
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0
       depth: false
 
     - name: mid_oblique
-      distance_mm: 120
-      tilt_deg: 40
-      n_poses: 6
+      distance_mm: 180
+      tilt_deg: 30
+      n_poses: 11
       azimuth_span_deg: 360
-      azimuth_start_deg: 20
+      azimuth_start_deg: 0
       roll_deg: 0
       depth: false
 
     - name: close_frontal
-      distance_mm: 100
-      tilt_deg: 60
-      n_poses: 15
+      distance_mm: 180
+      tilt_deg: 50
+      n_poses: 14
       azimuth_span_deg: 360
       azimuth_start_deg: 0
       roll_deg: 0
@@ -274,19 +433,21 @@ acquisition:
 # =============================================================================
 # CALIBRATION (hand-eye camera -> flange + intrinsics, drag-mode views)
 # =============================================================================
-# `spectra calibrate` on the robot PC. Robot (ip, tool, euler_order) and camera
-# stream (width, height, fps, n_avg_frames) come from `acquisition.robot` /
-# `acquisition.camera`, so they are not repeated here. Data in
-# DATA/camera_calibration/ (layout at the top of this file). The active tool on
-# the controller must be acquisition.robot.tool (0 = bare flange).
+# `spectra calibrate` on the robot PC, for the camera of acquisition.camera.type.
+# Robot (ip, tool, euler_order) and camera (width, height, fps, n_avg_frames, ...)
+# come from `acquisition.robot` / `acquisition.camera`, so they are not repeated
+# here. Data in DATA/camera_calibration/ (RealSense) or
+# DATA/camera_calibration_<type>/ (layout at the top of this file). The active
+# tool on the controller must be acquisition.robot.tool (0 = bare flange).
 calibration:
   board:
     chessboard_size: [7, 4]      # INNER corners (columns, rows)
-    square_size_mm:  33.8        # physical square side (MEASURE IT!)
+    square_size_mm:  9.91       # physical square side (MEASURE IT!)
 
   # K, D used by BOTH hand-eye and validation:
   #   realsense -> input/calibration/intrinsics_realsense.json (factory values,
-  #                written by the calibration acquisition, else read from the camera)
+  #                written by the calibration acquisition, else read from the camera;
+  #                RealSense only)
   #   opencv    -> output/intrinsics/intrinsics_opencv.json (`--modality intrinsics`)
   #   file      -> any JSON {"K": 3x3, "D": [[k1,k2,p1,p2,k3]]} given in `file`
   intrinsics:
@@ -296,8 +457,11 @@ calibration:
 
   hand_eye:
     method:            PARK      # PARK | TSAI | HORAUD | ANDREFF | DANIILIDIS
-    outlier_sigma:     0.5       # outlier threshold: median + sigma*std (lower = stricter)
-    max_reproj_err_px: 0.4       # views with mean PnP reprojection error above it are EXCLUDED
+    outlier_sigma:     2.5       # outlier threshold: median + sigma*std (lower = stricter)
+    max_reproj_err_px: 0.5       # views with RMS PnP reprojection error above it are EXCLUDED
+                                 # (keep it well above the intrinsics RMS, ~0.4 px)
+    refine:            true      # after the closed-form solve, refine cam2gripper + board pose
+                                 # by minimizing the corner reprojection error over all kept views
     only_images: []              # optional subset, e.g. ["img0001.png"]; empty = all
 
   acquisition:
@@ -308,7 +472,8 @@ calibration:
   validation:
     save_overlay: true           # observed (green) vs predicted (red) corners
 
-  # Colour sensor during the calibration views only.
+  # Colour sensor during the calibration views only. RealSense only: the GC1020C
+  # uses its acquisition.camera.gc1020c settings in the calibration views too.
   camera:
     frame_timeout_ms: 10000
     auto_exposure: false         # false = manual exposure/gain (stable corners between frames)
@@ -316,6 +481,55 @@ calibration:
     gain: 16
     auto_white_balance: true     # set false ONLY together with a tuned white_balance
     white_balance: null          # kelvin, used only if auto_white_balance = false
+
+  # Hyperspectral camera intrinsics (`spectra calibrate hsi`), from still images,
+  # no robot. Each enabled board is calibrated separately and the one with the
+  # LOWER RMS reprojection error is written to
+  # <output_dir>/intrinsics_opencv.json (same format as the robot camera's).
+  # Intrinsics do not depend on the absolute board scale, but keep the sizes
+  # right (and the ChArUco marker/square RATIO exact: detection depends on it).
+  hsi:
+    data_dir:   null             # null -> <data_root>/HSI_calibration
+    output_dir: null             # null -> <data_dir>/output/intrinsics
+    min_views_warn: 10           # warning below this number of valid views
+    max_focal_std_pct: 2.0       # board REJECTED (not saved) if the std of fx / fy is
+                                 # above this % of f: focal length not constrained
+    flags: []                    # cv2.calibrateCamera flags without CALIB_, e.g.
+                                 # [FIX_K3, ZERO_TANGENT_DIST] (few / frontal views)
+    chessboard:
+      enabled: true
+      folder: Chessboard         # images (*.png/jpg/bmp/tif), relative to data_dir
+      inner_corners: [7, 4]      # INNER corners (columns, rows)
+      square_size_mm: 5      # physical square side (MEASURE IT!)
+    charuco:
+      enabled: true
+      folder: Aruco              # images, relative to data_dir
+      squares: [8, 5]            # SQUARES (columns, rows), not inner corners
+      square_size_mm: 15.0       # physical chessboard square side (MEASURE IT!)
+      marker_size_mm: 9.45       # physical ArUco marker side (measured ratio 0.63)
+      dictionary: DICT_4X4_50    # cv2.aruco.DICT_* name
+      legacy_pattern: false      # true only for boards printed with OpenCV < 4.6
+      min_corners: 6             # views with fewer ChArUco corners are skipped
+
+  # Probe tip (TCP) calibration by pivoting (`spectra calibrate probe [acquire |
+  # calibrate | full]`): the probe as it is, flat tip, no fixture. In drag mode the
+  # flat face is held in a FIXED conical seat (countersink) and the orientation
+  # changed; ENTER saves the flange pose (tool 0). Poses in
+  # DATA/probe_calibration/input/<YYYYmmdd_HHMMSS>/ (one folder per acquisition),
+  # result in DATA/probe_calibration/output/tcp.json (used by Rerun for the tip frame).
+  # The offset along the probe axis is computed, not set:
+  #   offset = -tip_radius_mm * tan(cone_half_angle_deg)
+  # because with the flat face in the cone the point that stays still while
+  # pivoting is on the axis, r*tan(alpha) BEHIND the centre of the face.
+  probe:
+    tip_radius_mm: 4.14          # radius of the flat face (MEASURE IT!), needed to calibrate
+    cone_half_angle_deg: 45      # half-angle of the seat (45 = a 90 deg countersink)
+    max_tilt_deg: 30             # advised max tilt from the mean pose (the probe shoulder may touch the seat)
+    min_tilt_span_deg: 10        # warning below this excursion about either horizontal axis
+    n_poses: 15                  # target poses per acquisition
+    outlier_sigma: 2.5           # pose rejection: residual > median + sigma*std
+    max_cad_diff_mm: 3           # warning when the face centre is farther from the CAD tip
+    sessions: []                 # input/ sub-folders to use; empty = all (each = one seat placement)
 
 
 
@@ -333,14 +547,18 @@ vision:
     rgb_dir:           null
     pose_dir:          null
     camera_params_dir: null
+    # Lens undistortion of the images before vision, with the camera's K and
+    # distortions.npy (OpenCV calibration, e.g. GC1020C, or RealSense factory
+    # inverse Brown-Conrady, from intrinsics_source.json). K is unchanged.
+    # Report: <run>/undistortion.json. false = images used as acquired.
+    undistort:         true
 
   output:
-    # null → RESULTS/<dd-mm-yyyy>/<sample>, with run_name "vision", i.e.
-    #        RESULTS/<dd-mm-yyyy>/<sample>/vision/
+    # null → RESULTS/<dd-mm-yyyy>/<sample>/<model>, with run_name "vision", i.e.
+    #        RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/
     root:                        null
     run_name:                    null
     update_most_recent_symlink:  false
-    z_axis_points_down:          true
     # Replace an existing run folder instead of suffixing it _01, _02, ...
     # Keep this true: the next stage reads the mesh from the un-suffixed path.
     overwrite_existing_run:      true
@@ -353,11 +571,26 @@ vision:
     # PHYSICAL marker edge length in MILLIMETRES. Single source of truth for
     # the whole pipeline (acquisition bootstrap/servo included) — this sets the metric scale of the reconstruction,
     # and registration inherits it. Measure it properly.
-    marker_edge_length_mm:  25
-    origin_marker_id:       null
+    marker_edge_length_mm:  7.4 #9.6
+    # Output frame: markers at z = 0, +Z towards the cameras, right-handed,
+    # metres. Origin = centroid of the corners of `frame_marker_ids`; +X from
+    # the centre of x_axis_marker_ids[0] to that of x_axis_marker_ids[1]
+    # (pick two markers far apart). null = every corner / PCA direction,
+    # which is not fixed between runs. Same rule on the validation STL.
+    frame_marker_ids:       [0, 1, 2, 3, 4, 5]
+    x_axis_marker_ids:      [4, 1]
     min_views_per_marker:   2
     align_to_aruco:         true
     max_sim3_scale_deviation_when_poses_known: 0.05
+    # Metric scale (sfm; with the robot poses the frame is already metric and
+    # this is only checked):
+    #   markers = from the edge of each marker (marker_edge_length_mm, ~10 mm)
+    #   centers = from the distances between the marker centres, fitted on the
+    #             cassette table (~50 mm baselines, independent of the edge).
+    #             The markers are then the scale reference: their residual in
+    #             the validation is no longer an independent check.
+    scale_from:             centers
+    centers_table:          null      # null -> DATA/validation/<validation.fixture_table>
     detection_draw_scale:   2.0
     bundle_adjustment:      false
     ba_max_iters:           1000
@@ -365,10 +598,10 @@ vision:
     ba_huber_delta_px:      2.0
     ba_cam_prior_sigma_m:   0.10
     ba_cam_prior_sigma_deg: 5.0
-    reject_views_by_alignment_error: false
+    reject_views_by_alignment_error: true
     max_view_alignment_reproj_rmse_px: 15.0
     min_kept_views: 2
-    reject_views_with_no_markers: false
+    reject_views_with_no_markers: true
 
   surface:
     grid_step: 0.0
@@ -377,10 +610,18 @@ vision:
     min_neighbors: 3
     max_resolution: 3072
 
+  # Reconstruction model. Each model has its own section below with ALL its
+  # parameters (input size, zoom, thresholds, fusion): switching model = changing
+  # this key only; the other sections are ignored. Available: mast3r,
+  # vggt_omega, pi3, da3, mapanything, dust3r, pow3r, colmap (README §7.4).
+  # Each model runs in its own environment: bash spectra/scripts/2RunOnMufasa/Setup_env.sh <model>
+  # on Mufasa (README §1.3). Results: RESULTS/<date>/<sample>/<model>-<variant>/.
+  backend: mvsformerpp
+
   mast3r:
     # Hugging Face repo id (downloaded on first run) or a local .pth path.
     model_name: naver/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric
-    pipeline_variant: sfm
+    pipeline_variant: sfm #dense
     scene_graph: auto
     # Only needed when scene_graph contains "retrieval".
     retrieval_model: null
@@ -395,6 +636,16 @@ vision:
     sfm_min_conf_thr: 1.5
     sfm_clean_depth: true
     image_size: 512
+    # MASt3R input zoom: MASt3R gets the central 1/zoom of every image (the same
+    # window for all, resized to image_size) -> zoom x more pixels on the sample,
+    # same network size and time. 1 = whole image (off); a number >= 1; auto =
+    # the largest zoom (<= zoom_max) that keeps every detected ArUco corner,
+    # with zoom_margin, in the window. ArUco detection and colours use the whole
+    # images, outputs stay in the original pixels; the crops MASt3R saw are in
+    # <run>/inputs_mast3r_zoom/.
+    zoom:          auto
+    zoom_max:      2.5     # 2.5 = 1 network pixel per image pixel (1280-px images, image_size 512)
+    zoom_margin:   0.9     # window half-size >= (1 + margin) x the farthest marker corner from the centre
     neighbor_window: 2
     desc_conf_thr: 0.1
     dense_conf_thr: 12.0
@@ -414,8 +665,155 @@ vision:
     dense_refine_lr: 0.0
     confidence_percentile: 99.0
 
+  vggt_omega:
+    # VGGT-Omega (feed-forward, all views in one pass; no robot poses / K in
+    # input: the scale comes from the ArUco markers). Weights: gated HF repo
+    # facebook/VGGT-Omega, README §1.6.
+    # 512 = vggt_omega_1b_512.pt (authors: in-the-wild use)
+    # 416 = vggt_omega_1b_416_reproduce.pt (authors: reference for benchmarks)
+    variant: "512"
+    checkpoint: null            # null = the variant's, from HF (HF_HOME cache); or a local .pt
+    image_resolution: null      # null = the variant's (512 / 416)
+    resize_mode: balanced       # balanced ~ res^2 pixels (1280x800 -> 640x400 at 512) | max_size
+    zoom:          auto         # as mast3r.zoom: central window sized on the markers
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true # the model assumes it at the image centre: centre the input on the calibrated one
+    conf_percentile: 20.0       # drop the points below this confidence percentile (authors' demo)
+    filter_depth_edges: true    # drop flying points at depth discontinuities
+    depth_edge_rtol: 0.03
+    voxel_size_rel: 0.0         # fusion voxel as a fraction of the median depth; 0 = none (every valid pixel: the surface grid is at pixel spacing)
+    max_points: 10000000
+    confidence_percentile: 99.0 # Rerun colour map
+    autocast: true
+
+  # The feed-forward models below share: zoom / zoom_max / zoom_margin (as
+  # mast3r), center_principal_point, voxel_size_rel, max_points,
+  # confidence_percentile (see vggt_omega). conditioning: none = images only,
+  # k = + calibrated intrinsics, kpose = + robot poses. variant and
+  # conditioning go in the results folder name (e.g. pi3-x-kpose).
+  pi3:
+    # Pi3X (x, authors' recommendation) or Pi3 (base); weights yyfz233/Pi3X, yyfz233/Pi3
+    variant: x
+    conditioning: none          # none | k | kpose (Pi3X only)
+    checkpoint: null            # null = HF repo of the variant; or a local folder / .safetensors
+    pixel_limit: 255000         # authors' resize: ~255k pixels, sides multiple of 14
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    conf_threshold: 0.1         # sigmoid(conf) below it dropped (authors' example)
+    filter_depth_edges: true
+    depth_edge_rtol: 0.03
+    voxel_size_rel: 0.0
+    max_points: 10000000
+    confidence_percentile: 99.0
+
+  da3:
+    # Depth Anything 3, weights depth-anything/DA3<VARIANT> (CC BY-NC 4.0)
+    variant: nested-giant-large-1.1   # nested-giant-large-1.1 | giant-1.1 | large-1.1
+    conditioning: none          # none | kpose (K + poses together; output in the robot frame)
+    checkpoint: null
+    process_res: 504            # long side (authors' default), sides multiple of 14
+    ref_view_strategy: saddle_balanced
+    use_ray_pose: false
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    conf_percentile: 40.0       # points below this confidence percentile dropped (authors' export)
+    filter_depth_edges: true
+    depth_edge_rtol: 0.03
+    voxel_size_rel: 0.0
+    max_points: 10000000
+    confidence_percentile: 99.0
+
+  mapanything:
+    # MapAnything, weights facebook/map-anything (nc, CC BY-NC 4.0) or
+    # facebook/map-anything-apache (apache, Apache 2.0)
+    variant: nc
+    conditioning: k             # none | k | kpose
+    checkpoint: null
+    resolution_set: 518         # authors' fixed size per aspect: 4:3 -> 518x392
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    mask_edges: true            # authors' edge mask
+    apply_confidence_mask: false
+    conf_percentile: 10.0       # only with apply_confidence_mask
+    use_amp: true
+    voxel_size_rel: 0.0
+    max_points: 10000000
+    confidence_percentile: 99.0
+
+  # Pairwise models (dust3r, pow3r): the network sees two images at a time;
+  # every ordered pair of scene_graph, then the authors' global alignment (with
+  # k / kpose the intrinsics / poses are fixed there). Same environment as
+  # mast3r (.venv). Shared keys as the feed-forward models above, plus:
+  # scene_graph (auto = complete up to auto_complete_max_views, else swin-5;
+  # memory grows with the pairs), batch_size (pairs per pass), ga_niter /
+  # ga_lr / ga_schedule (alignment, authors' demo), min_conf_thr, clean_depth.
+  dust3r:
+    # DUSt3R, code in mast3r/dust3r, weights naver/DUSt3R_ViTLarge_BaseDecoder_<variant>
+    variant: 512_dpt            # 512_dpt (authors' best) | 512_linear | 224_linear
+    conditioning: k             # none | k | kpose (fixed in the alignment; the network takes RGB only)
+    checkpoint: null            # null = HF repo of the variant; or a local .pth
+    scene_graph: auto           # auto | complete | swin-<k> | logwin-<k> | oneref-<i>
+    auto_complete_max_views: 25
+    batch_size: 4
+    ga_niter: 300
+    ga_lr: 0.01
+    ga_schedule: linear
+    min_conf_thr: 3.0
+    clean_depth: true
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    voxel_size_rel: 0.0
+    max_points: 10000000
+    confidence_percentile: 99.0
+
+  pow3r:
+    # Pow3R, code in pow3r/ (git clone --recursive), weights
+    # pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth (bash spectra/scripts/2RunOnMufasa/Setup_env.sh pow3r)
+    conditioning: k             # none | k (rays in input) | kpose (+ relative pose of each pair)
+    checkpoint: null            # null = pow3r/checkpoints/Pow3R_ViTLarge_BaseDecoder_512_linear.pth
+    fix_rays: full              # authors' demo: full | rays | off
+    scene_graph: auto
+    auto_complete_max_views: 25
+    batch_size: 4
+    ga_niter: 300
+    ga_lr: 0.01
+    ga_schedule: linear
+    min_conf_thr: 3.0
+    clean_depth: true
+    zoom:          auto
+    zoom_max:      2.5
+    zoom_margin:   0.9
+    center_principal_point: true
+    voxel_size_rel: 0.0
+    max_points: 10000000
+    confidence_percentile: 99.0
+
+  colmap:
+    # Classic COLMAP (pycolmap-cuda12): SIFT, exhaustive matching, incremental
+    # mapping, PatchMatch stereo (CUDA). Environment .venv-colmap.
+    conditioning: k             # none (camera estimated) | k (calibrated, fixed) | kpose (+ robot poses: triangulation only)
+    max_image_size: -1          # long side for SIFT and PatchMatch; -1 = full resolution
+    max_num_features: 8192      # SIFT features per image (COLMAP default)
+    guided_matching: false
+    patch_match_window_radius: 5
+    patch_match_num_iterations: 5
+    min_consistent_views: 2     # depth kept if consistent with >= this many other views
+    voxel_size_rel: 0.0
+    max_points: 10000000
+    confidence_percentile: 99.0
+    num_threads: -1
+
   rerun:
-    # true -> record the run to RESULTS/<dd-mm-yyyy>/<sample>/vision/rerun/spectra.rrd
+    # true -> record the run to RESULTS/<dd-mm-yyyy>/<sample>/<model>/vision/rerun/spectra.rrd
     # (open it later with `rerun spectra.rrd`). Safe on SLURM: no viewer needed.
     enabled: false
     # true ONLY with a Rerun viewer running on this machine (live streaming on
@@ -456,10 +854,22 @@ registration:
   #   sweep  : one run per (res_reg, res_pc) pair, best pair kept
   mode: "sweep"
 
+  # What the HSI is registered on (the homography is the same; what changes
+  # is the 3D surface the pixels are lifted onto):
+  #   mesh  : surface_mesh.ply — height field, holes filled + smoothed
+  #   cloud : cloud.ply — fused cloud as is; median Z per render pixel,
+  #           pixels with no point stay empty
+  source: "mesh"
+
+  # 3D lookup on the render (registered regions, reported 3D error):
+  # bilinear (4 neighbours) | bicubic (Catmull-Rom 4x4). Fixed here: no longer
+  # chosen automatically as the one with the lower marker error.
+  lookup: "bilinear"
+
   # null → derived from sample_name + results_date:
   #   hsi_hdr      = DATA/input_registration/<sample>/<sample>_raw.hdr
   #   liveview_png = DATA/input_registration/<sample>/<sample>_raw.png  (ROI only)
-  #   mesh         = RESULTS/<dd-mm-yyyy>/<sample>/vision/surface_mesh.ply
+  #   mesh         = RESULTS/<dd-mm-yyyy>/<sample>/vision/surface_mesh.ply  (cloud.ply with source: cloud)
   #   aruco_json   = RESULTS/<dd-mm-yyyy>/<sample>/vision/aruco_markers_3d.json
   #   output_dir   = RESULTS/<dd-mm-yyyy>/<sample>/registration
   #
@@ -531,6 +941,24 @@ registration:
     rrd_basename:    "spectral.rrd"
     rbl_basename:    "spectral.rbl"
 
+  # PnP registration (perspective HSI camera), ALWAYS computed alongside the
+  # homography, in every mode: pose of the HSI camera from the ArUco corners
+  # (JSON 3D <-> HSI 2D, or LiveView PNG in roi mode) with the intrinsics of
+  # `spectra calibrate hsi`, then every surface point projected into the HSI
+  # image (occlusions and grazing views removed). No parallax error off the
+  # marker plane, unlike the homography. Outputs next to the homography ones:
+  #   <sample>_pnp.json, sheet "PnP" of <sample>_registration_errors.xlsx,
+  #   <sample>_pnp_reprojection.png, <sample>_pnp_view_angle.png,
+  #   spectral_pointcloud_<sample>_pnp.ply / .bin
+  # Batch / sweep summaries get PnP columns. Skipped (warning) without intrinsics.
+  pnp:
+    intrinsics:         null   # null -> calibration.hsi output (intrinsics_opencv.json)
+    ransac_reproj_px:   3.0    # solvePnPRansac threshold (>= 2 markers)
+    refine:             true   # Levenberg-Marquardt refinement on the inliers
+    occlusion_tol_mm:   1.0    # z-buffer: points this far behind the nearest stay visible
+    max_view_angle_deg: 85.0   # drop surface points seen more grazing than this
+    save_pointcloud:    true   # spectral_pointcloud_<sample>_pnp.* (also needs export.save_pointcloud)
+
   # ------------------------------------------------------------------
   # mode == "batch"
   # Scans DATA/input_registration/<sample>/<sample>_raw.hdr. Mesh + ArUco come
@@ -555,3 +983,57 @@ registration:
       - [1.0, 0.5]
       - [0.5, 0.5]
       - [0.2, 0.5]
+
+# -----------------------------------------------------------------------------
+# Validation against ground-truth phantoms (spectra validate, README §9).
+# Data in <data_root>/validation/: the marker table + one STL per phantom
+# (the cassette with that phantom in the recess, CAD frame, mm, Z up).
+# A sample is mapped to its phantom by its name (T1_P2_R3 = phantom T1, pose
+# P2, repetition R3) or by `cases`. Add "validation" to `stages` to run it at
+# the end of `spectra full`. For the `frame` alignment set
+# vision.aruco.frame_marker_ids / x_axis_marker_ids for these runs.
+# -----------------------------------------------------------------------------
+validation:
+  fixture_table: "Tabella_marker_cassetta.xlsx"
+  phantoms:                         # name -> STL (+ optional roi_mm: [xmin, xmax, ymin, ymax], CAD)
+    T1: {stl: "Target1+Cassetta (3mm)_90.stl"}
+    T2: {stl: "Target2+Cassetta (3mm)_90.stl"}
+    T3: {stl: "Target3+Cassetta (3mm)_90.stl"}
+    T4: {stl: "Target4+Cassetta (3mm)_90.stl"}
+    T5: {stl: "Target5+Cassetta (3mm)_90.stl"}
+  cases: {}                         # sample -> phantom, for samples not named as sample_pattern
+  sample_pattern: '^(?P<phantom>[^_]+)_(?P<pose>[^_]+)_(?P<rep>[^_]+)$'
+  model_label: null                 # name in the summary; null = backend + variant (mast3r-sfm)
+  vision:
+    source: cloud                    # mesh = surface_mesh.ply (what registration uses) | cloud
+    primary: icp                    # frame | kabsch | icp: the alignment of the summary
+    sample_spacing_mm: 0.10         # surface sampling step of STL and reconstruction
+    roi_margin_mm: 5.0              # around the phantom (XY box of the STL above the markers)
+    occluder_margin_mm: 20.0        # STL around the box that can hide it from the cameras
+    icp: {enabled: true, max_corr_mm: 2.0, iters: 50, max_slope_deg: 60}   # ICP only where less steep (null = all)
+    thresholds_mm: [1.0, 2.0]       # "% of points within"
+    height_bin_mm: 2.0              # error vs height above the marker plane
+    visibility_tol_mm: 1.0
+    error_map_max_mm: 2.0           # colour scale of error_map.ply / validation.rrd
+    save_error_map: true
+    save_rrd: true
+    fiducials:                      # per-bersaglio error: the holes of the STL found in the photos
+      enabled: true
+      polarity: bright              # bright = bersaglio lighter than the phantom (white on black) | dark
+      search_radius_mm: 6.0         # around the expected position; at most 45% of the spacing between bersagli
+      max_view_angle_deg: 60        # views within this angle of the hole axis
+      min_contrast: 20              # spot peak - background, grey levels 0-255
+      outlier_mm: 1.0               # views farther than this from the median are dropped
+      min_views: 2
+      save_sheet: true              # fiducials.png: photo crops around each bersaglio
+  registration:                     # phase 2: HSI -> 3D, leave-one-marker-out vs the markers of vision
+    min_fit_markers: 3              # markers the homography is fitted on, at least
+    lookup: bilinear                # bilinear | bicubic (3D lookup on the render)
+    thresholds: {reproj_px: 2.0, tre_mm: 1.5}   # check: mean 3D error < tre_mm (markers TRE and bersagli vs RGB); reproj_px = information only, not a check
+    save_overlay: true              # overlay.png: detected corners (green) vs hold-out predictions (red)
+    targets:                        # bersagli in the HSI image: error above the marker plane (parallax)
+      enabled: true
+      polarity: bright              # bright = bersaglio lighter than the phantom in the HSI image | dark
+      search_radius_mm: 6.0         # around the predicted pixel; at most 45% of the spacing between bersagli
+      min_contrast: 20              # spot peak - background, grey levels 0-255
+      max_axis_tilt_deg: 80         # only holes facing up within this angle (HSI camera above)
