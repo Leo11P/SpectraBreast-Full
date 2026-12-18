@@ -129,7 +129,8 @@ class LiveRobotViz:
         rr.spawn(memory_limit="512MB")
         self.tree = rr_urdf.UrdfTree.from_file_path(urdf, entity_path_prefix=viz.WORLD_ROOT)
         self.tree.log_urdf_to_recording()
-        viz._log_floor(floor_z_mm)
+        import rerun_hub
+        rerun_hub.log_floor(rr, viz.WORLD_ROOT)
         self.rr, self.viz = rr, viz
 
         self.rpc = Robot.RPC(ip)              # read-only connection for the viewer

@@ -176,7 +176,7 @@ def _mvsformerpp_model(lcfg, device):
     if cfg_json.is_file():                         # what the authors' ConfigParser reads (resume.parent)
         import json
 
-        cfg = json.loads(cfg_json.read_text())
+        cfg = json.loads(cfg_json.read_text(encoding="utf-8"))
     else:
         cfg = ckpt["config"]
         cfg = cfg.__dict__.get("_config", cfg) if not isinstance(cfg, dict) else cfg

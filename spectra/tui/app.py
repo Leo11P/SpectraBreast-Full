@@ -67,7 +67,9 @@ class SpectraTUI(App):
         Binding("escape", "unfocus", "Leave field", show=False),
         Binding("h", "hwcheck", "HW check"),
         Binding("o", "open_results", "Results→Rerun"),
+        Binding("p", "preview_poses", "Preview poses"),
         Binding("v", "viewer", "Viewer"),
+        Binding("ctrl+l", "live_camera", "Live cam"),
         Binding("x", "stop_cmd", "Stop cmd"),
         Binding("ctrl+s", "snapshot", "Snapshot"),
         Binding("ctrl+w", "webui", "Robot web UI", show=False),
@@ -87,10 +89,16 @@ class SpectraTUI(App):
         # shared by every pipeline; passed as --set, or saved first when needed
         self.overrides: dict[str, object] = {}
         self._saved_vals: tuple | None = None
+        # the default sample of this session: its date-time signature (not the
+        # last sample of default.yaml). An acquisition with it asks once first.
+        self.default_sample = time.strftime("%Y%m%d_%H%M")
+        self._sample_ok: set[str] = set()          # default names the user chose to keep
+        self.set_override("sample_name", self.default_sample)
         self.ping = {"robot": ("off", "…", ""), "camera": ("off", "…", ""),
                      "mufasa": ("off", "", 0.0)}
         self._starting = False
         self._cmd_owns_robot = False
+        self._cmd_has_camera = False
         self._stale: set[str] = set()
         self._history: list[tuple[str, Text]] = []
         self._cfg_dirty = False
@@ -378,9 +386,12 @@ class SpectraTUI(App):
             self._pill("#p-camera", lv, f"{theme.dot(lv)} CAMERA {fps:g} fps{ar}",
                        f"camera {cip} streaming in the live viewer, frame age "
                        f"{vs.get('cam_age_s')} s")
-        elif cam == "paused" or self.viewer.camera_paused:
+        elif self._cmd_has_camera:
             self._pill("#p-camera", "warn", f"{theme.dot('warn')} CAMERA ⇄ used by the command",
                        "the live view gave the camera to the running command")
+        elif not self.viewer.live_camera and clvl == "ok":
+            self._pill("#p-camera", "ok", f"{theme.dot('ok')} CAMERA free",
+                       f"camera {cip} answers; not held by the TUI · ctrl+l shows it live in Rerun")
         else:
             short = {"ok": "answers (not streaming)", "warn": "no answer",
                      "err": "no network"}.get(clvl, "…")
@@ -615,6 +626,7 @@ class SpectraTUI(App):
         rc = None
         try:
             if camera:
+                self._cmd_has_camera = True
                 r = await self.viewer.pause_camera()
                 if not r.get("ok"):
                     self.log_line(f"✘ the live viewer did not release the camera: {r.get('msg')}",
@@ -638,9 +650,11 @@ class SpectraTUI(App):
             self._starting = False
             self._cmd_owns_robot = False
             if camera:
+                self._cmd_has_camera = False
                 r = await self.viewer.resume_camera()
                 if r.get("ok"):
-                    self.log_line("⇄ camera back to the live view", MUTED, "cmd")
+                    self.log_line("⇄ camera back to the live view" if self.viewer.live_camera
+                                  else f"⇄ {r.get('msg')}", MUTED, "cmd")
             ok = rc == 0
             dt = time.time() - (self.runner.t0 or time.time())
             self.log_line(f"{'✔' if ok else '✘'} {title}: exit {rc} ({dt:.0f}s)",
@@ -701,6 +715,24 @@ class SpectraTUI(App):
                       "command starts.")
             return
         ctx = self.run_context()
+        saves = ((pid == "acquire" and values.get("mode") == "run")
+                 or (pid == "full" and "acquisition" in ctx["stages"]
+                     and not (values.get("preview") or values.get("dry"))))
+        name = ctx.get("sample") or ""
+        if saves and name == self.default_sample and name not in self._sample_ok:
+            def answer(keep):
+                if keep:
+                    self._sample_ok.add(name)
+                    self.run_pipeline(pid, values)
+                else:
+                    self.focus_sample()
+            self.push_screen(Confirm(
+                f"The sample name is still the default, [b]{name}[/b] (date and time of this "
+                "session): the images and poses go to DATA/input_vision/" + name + "/.\n\n"
+                "Keep it, or go back and type the sample's name (Sample name, in the "
+                "settings of this pipeline)?", yes=f"Keep {name}", title="Sample name",
+                no="Rename"), answer)
+            return
         args = p.build(values, ctx) + self.override_args(pid)
         title = "spectra " + " ".join(a for a in args if not a.startswith("vision.rerun"))
         title = title.replace("--set ", "")
@@ -725,6 +757,27 @@ class SpectraTUI(App):
             self.confirm(text, go, yes="Start", title=p.title, kind="danger" if robot else "")
         else:
             go()
+
+    def action_preview_poses(self) -> None:
+        """`spectra acquire preview`: the planned poses in the Rerun cell view
+        before an acquisition (robot still, nothing saved). Uses the Acquisition
+        pipeline's sample / settings, always with Rerun on."""
+        try:
+            vals = dict(self.query_one(RunTab).values["acquire"])
+        except Exception:
+            vals = {}
+        vals.update(mode="preview", overwrite=False, no_viz=False)
+        self.run_pipeline("acquire", vals)
+
+    def focus_sample(self) -> None:
+        """The Run tab's Sample name field, focused with its text selected."""
+        try:
+            self.action_tab("run")
+            w = self.query_one("#rp-sample_name", Input)
+            w.focus()
+            w.select_all()
+        except Exception:
+            self.notify("Type the sample name in the pipeline's settings (Sample name).")
 
     def _after_acquire(self, args):
         def done(rc):
@@ -934,6 +987,23 @@ class SpectraTUI(App):
                 await asyncio.sleep(0.5)
             self.viewer.start()
         self.run_worker(restart(), group="viewer")
+
+    def action_live_camera(self) -> None:
+        """ctrl+l: stream the camera into Rerun (the TUI then holds it) or leave it free."""
+        on = not self.viewer.live_camera
+        self.viewer.live_camera = on
+
+        async def go():
+            if self._cmd_has_camera:            # applied when the command gives it back
+                self.notify(f"live camera {'on' if on else 'off'} after the running command")
+                return
+            r = await (self.viewer.resume_camera() if on else self.viewer.pause_camera())
+            ok = r.get("ok")
+            self.log_line(f"live camera {'ON: the TUI holds the camera' if on else 'OFF: camera free'}"
+                          + ("" if ok else f" — {r.get('msg')}"),
+                          MUTED if ok else ERR, "viewer")
+            self._render_pills()
+        self.run_worker(go(), group="viewer")
 
     def action_cell_layout(self) -> None:
         async def go():

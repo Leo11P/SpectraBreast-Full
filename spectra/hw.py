@@ -473,6 +473,7 @@ class CartesianJog:
         self.tool = int((acq.get("robot") or {}).get("tool", 0))
         self.user = int((acq.get("robot") or {}).get("user", 0))
         self.T_cam = _hand_eye_mm(acq)                     # camera in flange, mm (or None)
+        self.motion = acquire.motion_cfg(acq)              # MoveJ smoothing (acquisition.motion)
         if self.T_cam is not None:
             col.T_CAM2GRIPPER_MM = self.T_cam.copy()
         self.model = FR5CollisionModel(verbose=False)
@@ -623,9 +624,12 @@ class CartesianJog:
         except Exception:
             return ""
 
-    def movej(self, q, vel: float, plan_only: bool = False) -> dict:
-        """MoveJ to joint target q (deg), path sampled and collision-checked."""
+    def movej(self, q, vel: float, plan_only: bool = False, motion: dict | None = None) -> dict:
+        """MoveJ to joint target q (deg), path sampled and collision-checked.
+        motion: smoothing (acquire.motion_cfg keys) for this move; default the
+        config's acquisition.motion, the same profile as the acquisition."""
         np = self.np
+        m = self.acquire.motion_cfg({"motion": {**self.motion, **(motion or {})}})
         if len(q) != 6 or not (0 < vel <= MAX_JOG_VEL):
             return {"ok": False, "msg": f"movej needs 6 joints and speed (0, {MAX_JOG_VEL:g}] %"}
         if self.moving():
@@ -643,16 +647,20 @@ class CartesianJog:
         why = motion_block(self.rpc)
         if why:
             return {"ok": False, "msg": f"movej: {why}"}
-        rc = self.rpc.MoveJ([float(v) for v in q1], self.tool, self.user, vel=vel)
-        rc = rc[0] if isinstance(rc, (list, tuple)) else rc
-        if rc != 0:
-            return {"ok": False, "msg": f"movej max dq {dq:.1f} deg: MoveJ code {rc}"
-                    + self._mode_hint()}
-        self.wait_still(60.0)
+        smooth = self.acquire.smoothing_on(self.rpc, m, waypoints=False)
+        try:
+            rc = self.rpc.MoveJ([float(v) for v in q1], self.tool, self.user, vel=vel)
+            rc = rc[0] if isinstance(rc, (list, tuple)) else rc
+            if rc != 0:
+                return {"ok": False, "msg": f"movej max dq {dq:.1f} deg: MoveJ code {rc}"
+                        + self._mode_hint()}
+            self.wait_still(60.0)
+        finally:
+            self.acquire.smoothing_off(self.rpc, m)
         miss = float(np.max(np.abs(np.array(self.joints()) - q1)))
-        return {"ok": miss < 0.2, "miss_deg": round(miss, 3),
+        return {"ok": miss < 0.2, "miss_deg": round(miss, 3), "smoothing": smooth,
                 "msg": f"movej max dq {dq:.1f} deg, arrived within {miss:.2f} deg"
-                + ("" if miss < 0.2 else " — NOT at the target")}
+                + ("" if miss < 0.2 else " — NOT at the target") + f" · {smooth}"}
 
 
 def serve(acq: dict) -> int:
@@ -701,7 +709,8 @@ def serve(acq: dict) -> int:
 # VERB: status | enable | disable | auto | manual | drag-on | drag-off | reset
 #       | stop | speed N | jog FRAME AXIS DIR STEP [VEL]
 #       | move|plan FRAME AXIS SIGN STEP VEL      (Cartesian, see CartesianJog)
-#       | movej|planj J1..J6 VEL                  (saved poses)
+#       | movej|planj J1..J6 VEL [SMOOTH ACC JERK] (saved poses; smoothing as
+#                                                 acquisition.motion if omitted)
 #       | quit
 # "stop" is executed at once by the stdin thread on its own RPC connection,
 # so it works while a move is running in the main thread.
@@ -801,10 +810,16 @@ def agent(acq: dict) -> int:
                     r = st["cj"].step(verb, args[0], args[1], args[2], float(args[3]),
                                       float(args[4]))
                 else:
-                    if len(args) != 7:
-                        raise ValueError("movej|planj J1 J2 J3 J4 J5 J6 VEL")
+                    if len(args) not in (7, 10):
+                        raise ValueError("movej|planj J1 J2 J3 J4 J5 J6 VEL "
+                                         "[SMOOTH(0|1) ACC_DEG_S2 JERK_DEG_S3]")
+                    motion = None
+                    if len(args) == 10:
+                        motion = {"smooth": args[7] not in ("0", "false", "off"),
+                                  "max_acc_deg_s2": float(args[8]),
+                                  "max_jerk_deg_s3": float(args[9])}
                     r = st["cj"].movej([float(v) for v in args[:6]], float(args[6]),
-                                       plan_only=verb == "planj")
+                                       plan_only=verb == "planj", motion=motion)
                 reply(cid, verb, r.pop("ok"), r.pop("msg") + st["cj"].warning, **r)
             elif verb in ROBOT_ACTIONS:
                 codes = _do_action(rpc, verb, args)

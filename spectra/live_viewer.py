@@ -47,8 +47,6 @@ URDF = ACQ / "fairino_description" / "urdf" / "fairino5_v6.urdf"
 URDF_VIEW = URDF.with_name("fairino5_v6_painted.urdf")
 URDF_VIEW = URDF_VIEW if URDF_VIEW.exists() else URDF
 W = "world"
-PLANE_RGBA = [0, 210, 180, 110]          # aqua-green, translucent
-PLANE_HALF_M = 0.8
 ROBOT_HZ, CAMERA_HZ = 20, 10
 
 
@@ -168,10 +166,7 @@ class LiveViewer:
         self.tree = rerun_hub.log_robot(rr, URDF, prefix=W)
         self.joints = {j.name: j for j in self.tree.joints()
                        if j.joint_type in ("revolute", "continuous")}
-        rr.log(f"{W}/base_plane", rr.CoordinateFrame("base_link"),
-               rr.Boxes3D(centers=[[0, 0, -0.002]], half_sizes=[[PLANE_HALF_M, PLANE_HALF_M, 0.002]],
-                          colors=[PLANE_RGBA], fill_mode=rr.components.FillMode.Solid),
-               static=True)
+        rerun_hub.log_floor(rr, W)
         aruco = self.cfg.get("aruco") or {}
         try:
             self.aruco = rerun_hub.ArucoOverlay(aruco["dictionary"], aruco["marker_length_mm"],

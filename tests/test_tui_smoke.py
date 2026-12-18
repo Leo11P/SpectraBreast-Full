@@ -19,6 +19,7 @@ class FakeViewer:
     def __init__(self):
         self.calls, self.stats, self.t_stats = [], {}, 0.0
         self.alive, self.enabled, self.camera_paused = True, True, False
+        self.live_camera = False
         self.restarts, self.last_exit = 0, None
         self.streaming_robot = False
 
@@ -49,6 +50,11 @@ def make_app():
     return app
 
 
+async def _no_poll():
+    """Stands in for SpectraTUI._poll: on a PC wired to the cell the real
+    network probe would overwrite the pill states a test sets."""
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -77,6 +83,7 @@ def test_tabs_render_and_switch():
 def test_pills_without_hardware():
     async def go():
         app = make_app()
+        app._poll = _no_poll
         async with app.run_test(size=SIZE) as pilot:
             app.ping["robot"] = ("err", "no address", "192.168.58.2")
             app.ping["camera"] = ("warn", "no answer", "192.168.1.121")
@@ -127,6 +134,32 @@ def test_camera_handoff_wraps_the_command():
                               on_done=done.append)
             await _wait(pilot, lambda: done)
             assert done == [3] and app.viewer.calls[-1] == "resume"
+    run(go())
+
+
+def test_live_camera_is_off_by_default_and_toggles():
+    """The TUI leaves the camera free unless ctrl+l asks for the live camera."""
+    from spectra.tui.procs import ViewerAgent
+    agent = ViewerAgent(lambda *a: None, lambda d: None)
+    assert agent.live_camera is False and "--camera-paused" in agent.argv()
+    r = asyncio.run(agent.resume_camera())          # after a command: stays free
+    assert r["ok"] and agent.camera_paused
+
+    async def go():
+        app = make_app()
+        app._poll = _no_poll
+        async with app.run_test(size=SIZE) as pilot:
+            app.ping["camera"] = ("ok", "answers", "192.168.1.121")
+            app._render_pills()
+            await pilot.pause(0.2)
+            assert "CAMERA free" in str(app.query_one("#p-camera").render())
+            app.set_focus(None)
+            await pilot.press("ctrl+l")
+            await pilot.pause(0.3)
+            assert app.viewer.live_camera and app.viewer.calls[-1] == "resume"
+            await pilot.press("ctrl+l")
+            await pilot.pause(0.3)
+            assert not app.viewer.live_camera and app.viewer.calls[-1] == "pause"
     run(go())
 
 

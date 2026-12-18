@@ -5065,10 +5065,10 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rerun-sdk" },
     { name = "rich" },
-    { name = "textual" },
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-
+    { name = "textual" },
+    { name = "typer" },
 ]
 
 [package.optional-dependencies]
@@ -5163,6 +5163,7 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'mast3r'", specifier = ">=0.4" },
     { name = "safetensors", marker = "extra == 'pi3'", specifier = ">=0.4" },
     { name = "safetensors", marker = "extra == 'vggt-omega'", specifier = ">=0.4" },
+    { name = "scipy", specifier = ">=1.15.3" },
     { name = "scipy", marker = "extra == 'acquisition'", specifier = ">=1.11" },
     { name = "scipy", marker = "extra == 'processing'", specifier = ">=1.11" },
     { name = "textual", specifier = ">=0.80" },

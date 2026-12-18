@@ -66,11 +66,29 @@ LIVE_SCALE = 0.5                # live images are logged at half resolution
 LIVE_JPEG_QUALITY = 70
 
 # activity-specific subtrees: hidden by the other blueprints
-ACQ_ONLY = ["/world/acq/**", "/world/collision/**", "/world/floor/**"]
+ACQ_ONLY = ["/world/acq/**", "/world/collision/**"]
 #: set by the TUI when its always-on live viewer streams the robot joints and
 #: the camera frame: other processes then do not log them again
 VIEWER_OWNS_ROBOT_ENV = "SPECTRA_VIEWER_OWNS_ROBOT"
 ROBOT_EYE = dict(position=[1.6, 1.6, 1.1], look_target=[0.0, 0.0, 0.35])
+
+#: the floor of every cell view (live, acquisition, preview, self-test): one
+#: aqua plate at the robot base (z = 0), 75 % opaque
+FLOOR_ENTITY = "base_plane"
+FLOOR_RGBA = [0, 210, 210, 191]
+FLOOR_HALF_M = 1.5               # 3 m x 3 m
+FLOOR_THICK_M = 0.004
+
+
+def log_floor(rr, prefix: str = "world") -> None:
+    """The aqua floor plate (static), top face at z = 0 in base_link. Also
+    blanks the old grey grid (`<prefix>/floor`) kept by older recordings."""
+    rr.log(f"{prefix}/floor", rr.Clear(recursive=True), static=True)
+    h = FLOOR_THICK_M / 2
+    rr.log(f"{prefix}/{FLOOR_ENTITY}", rr.CoordinateFrame("base_link"),
+           rr.Boxes3D(centers=[[0, 0, -h]], half_sizes=[[FLOOR_HALF_M, FLOOR_HALF_M, h]],
+                      colors=[FLOOR_RGBA], fill_mode=rr.components.FillMode.Solid),
+           static=True)
 
 
 #: the 3D view draws only the robot's visual meshes: the collision ones (the
@@ -138,13 +156,12 @@ def cell_blueprint(acquisition: bool = False, scan: bool = False):
             Console (the TUI's messages) | Status tabs
 
     acquisition=False (live viewer, idle): acquisition-only entities hidden.
-    acquisition=True: target cube, planned/acquired poses, collision boxes and
-    the collision floor shown (the cosmetic base plane is hidden then, so
-    there is one floor only). The robot and the camera are never hidden.
+    acquisition=True: target cube, planned/acquired poses and collision boxes
+    shown. The robot, the camera and the aqua floor are never hidden.
     """
     import rerun.blueprint as rrb
     if acquisition:
-        contents = ["+ /world/**", "- /world/base_plane/**"]
+        contents = ["+ /world/**"]
     else:
         contents = ["+ /world/**"] + [f"- {p}" for p in ACQ_ONLY]
     contents += [f"- {p}" for p in ROBOT_HIDDEN]
