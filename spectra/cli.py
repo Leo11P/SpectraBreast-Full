@@ -873,15 +873,17 @@ def calibrate_cmd(
 # =============================================================================
 
 @app.command("validate", rich_help_panel=_MAIN,
-             short_help="Validation against the ground-truth phantoms: run | summary.")
+             short_help="Validation against the ground-truth phantoms: run | summary | targets.")
 def validate_cmd(
     step: Optional[str] = typer.Argument(
-        None, metavar="[run|summary]", show_default=False,
+        None, metavar="[run|summary|targets]", show_default=False,
         help="run (default): validate the sample against its vision run | "
-             "summary: every validated sample under results_root."),
+             "summary: every validated sample under results_root | "
+             "targets (--modality robot): the points to touch in the robot base frame."),
     modality: Optional[str] = typer.Option(
-        None, "--modality", "-m", help="vision (protocol phase 1) | registration (phase 2). "
-                                     "Omitted: every modality."),
+        None, "--modality", "-m", help="vision (protocol phase 1) | registration (phase 2) | "
+                                     "robot (phase 3, coordinates in the robot base frame). "
+                                     "Omitted: vision and registration."),
     config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True,
                                 readable=True, show_default=_CONFIG_SHOWN,
                                 help="Unified YAML (needs a `validation:` section)."),
@@ -901,22 +903,26 @@ def validate_cmd(
     """Validation against ground-truth phantoms. `run`: one sample (--sample) or
     every case (--all); on Mufasa when mufasa.enabled is true (like vision /
     registration), else here. `summary`: always here, from the metrics.json
-    under results_root."""
+    under results_root. `targets --modality robot`: the marker centres and the
+    bersagli in the robot base frame (validation/robot/targets_base.json), here."""
     from . import validation
 
     cmd = "uv run spectra validate"
-    if step is not None and step not in validation.STEPS:
-        if step in validation.MODALITIES:
+    all_steps = validation.STEPS + validation.ROBOT_STEPS
+    if step is not None and step not in all_steps:
+        if step in validation.ALL_MODALITIES:
             _fail(f"`{step}` is a modality: give it with --modality.",
                   f"{cmd} --modality {step}")
-        meant = _suggest(step, validation.STEPS)
-        _fail(f"`{step}` is not a validation step ({' | '.join(validation.STEPS)}).",
+        meant = _suggest(step, all_steps)
+        _fail(f"`{step}` is not a validation step ({' | '.join(all_steps)}).",
               f"{cmd} {meant}" if meant else f"{cmd} --help")
-    if modality is not None and modality not in validation.MODALITIES:
-        meant = _suggest(modality, validation.MODALITIES)
+    if modality is not None and modality not in validation.ALL_MODALITIES:
+        meant = _suggest(modality, validation.ALL_MODALITIES)
         _fail(f"--modality {modality!r} is not a validation modality "
-              f"({' | '.join(validation.MODALITIES)}).",
+              f"({' | '.join(validation.ALL_MODALITIES)}).",
               f"{cmd} --modality {meant}" if meant else f"{cmd} --help")
+    if step in validation.ROBOT_STEPS and modality is None:
+        modality = validation.ROBOT
     try:
         steps = validation.plan(modality, step)
     except ValueError as exc:
@@ -936,6 +942,18 @@ def validate_cmd(
           + ("" if what == "summary" else ", every case" if all_cases
              else f", sample {cfg.sample_name!r}"))
     try:
+        if modalities == [validation.ROBOT]:          # robot PC, never on Mufasa
+            if all_cases:
+                _fail("--modality robot works on one sample: drop --all.",
+                      f"{cmd} {what} --modality robot --sample <sample>")
+            if dry_run:
+                print(f"\\[dry-run] would write the robot {what} of {cfg.sample_name} here.")
+                return
+            _require_local_processing(["validation"])
+            from .validation import robot
+
+            robot.run_targets(cfg)
+            return
         if what == "summary":
             if dry_run:
                 print(f"\\[dry-run] would summarise {cfg.results_root}/*/*/*/validation/")
