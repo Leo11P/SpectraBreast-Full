@@ -204,7 +204,7 @@ class LiveViewer:
                           child_frame="camera_image"))
 
     def _load_tool(self):
-        """(meshes, tip, tip_R) of acquisition.end_effector in the flange frame (m),
+        """(meshes, tip, tip_R, stl_tip_T) of acquisition.end_effector in the flange frame (m),
         None when the section is missing or the STL cannot be read."""
         try:
             import end_effector
@@ -218,7 +218,7 @@ class LiveViewer:
             tip = spec.get("probe_tip_flange_mm")
             tip = None if tip is None else np.asarray(tip, float) / 1000.0
             log(end_effector.describe(spec))
-            return meshes, tip, spec.get("probe_tip_flange_R")
+            return meshes, tip, spec.get("probe_tip_flange_R"), end_effector.stl_tip_T_m(spec)
         except (SystemExit, Exception) as e:
             log(f"end effector not drawn ({e})")
             return None

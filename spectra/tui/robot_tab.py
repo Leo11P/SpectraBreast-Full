@@ -7,6 +7,7 @@ always works.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -25,7 +26,17 @@ from .widgets import card
 REPO = Path(__file__).resolve().parents[2]
 POSES = REPO / "DATA" / "poses.json"
 IK_STEPS = [(0.5, 0.2), (1, 0.5), (2, 1), (5, 2), (10, 5), (20, 10)]     # (mm, deg)
-IK_FRAMES = ("camera", "tool", "base")
+IK_FRAMES = ("camera", "probe", "tool", "base")
+#: the probe frame needs the CALIBRATED tip (spectra calibrate → tcp.json)
+PROBE_TCP = REPO / "DATA" / "probe_calibration" / "output" / "tcp.json"
+# controller: continuous jog speed per % of the pad's speed setting, at full stick
+VEL_MM_S_PER_PCT, VEL_DEG_S_PER_PCT = 2.0, 1.0
+VEL_RESEND_S = 0.1                  # the agent stops if nothing arrives for 0.35 s
+VEL_LINGER_S = 1.0                  # the jog loop waits this long for the next push
+
+
+def probe_available() -> bool:
+    return PROBE_TCP.is_file()
 # action -> (axis, sign) per frame. camera/tool: x right, y down, z forward
 # (OpenCV); base: x forward, y left, z up (robot base).
 IK_MAP = {
@@ -92,10 +103,20 @@ class JogPad(Vertical, can_focus=True):
         self.frame, self.step_i, self.vel = "camera", 3, 10
         self.pending = False
         self.last, self.last_ok = "", True
+        # PS4 / game controller (spectra/gamepad.py): nothing moves until armed
+        # with OPTIONS; a held stick / trigger / L1 R1 sends steps back to back,
+        # releasing it stops the arm
+        self.pad_on, self.pad_name, self.pad_msg = False, "", ""
+        self.pad_armed = False
+        self.pad_hold: tuple[str | None, float] = (None, 0.0)
+        self._pad_latch: str | None = None     # refused / failed: wait for a release
+        self._pad_task: asyncio.Task | None = None
+        self._vel_on = False                   # the agent's continuous jog is running
 
     def compose(self) -> ComposeResult:
         yield Static("", id="jogbanner")
         yield Static("", id="joginfo")
+        yield Static("", id="padinfo")
         for row in PAD:
             with Horizontal(classes="padrow"):
                 for action, label in row:
@@ -107,6 +128,10 @@ class JogPad(Vertical, can_focus=True):
             yield Button("step +  ]", id="pad-stepp", compact=True)
         yield Static(f"[{MUTED}]↑↓←→ move · W S forward/back · A D roll · I K pitch · J L yaw · "
                      "T frame · [ ] step · , . speed · space STOP[/]", classes="hint")
+        yield Static(f"[{MUTED}]🎮 OPTIONS arm · left stick fwd/back/left/right · right stick "
+                     "pitch/yaw · L1 R1 roll · L2 R2 down/up · ✕ STOP · △ frame · "
+                     "d-pad ←→ step ↑↓ speed · □ record touch · ○ next target · "
+                     "release = stop[/]", classes="hint")
 
     def on_mount(self) -> None:
         self.refresh_info()
@@ -130,7 +155,10 @@ class JogPad(Vertical, can_focus=True):
         b.update("⌨ JOG KEYS ACTIVE — every key press moves the arm · space = STOP" if active
                  else "click here (or Tab into the pad) to jog with the keyboard")
         mm, deg = IK_STEPS[self.step_i]
+        if self.frame == "probe" and not probe_available():
+            self.frame = "camera"
         axes = ("x right · y down · z optical axis" if self.frame == "camera" else
+                "probe tip axes · rotations pivot on the tip" if self.frame == "probe" else
                 "flange axes (tool 0)" if self.frame == "tool" else
                 "up/down Z · left/right Y · fwd/back X")
         state = (f"[{WARN}]● moving…[/]" if self.pending else "")
@@ -138,6 +166,141 @@ class JogPad(Vertical, can_focus=True):
         self.query_one("#joginfo", Static).update(
             f"frame [b reverse] {self.frame} [/] [{MUTED}]{axes}[/]\n"
             f"step [b]{mm:g} mm / {deg:g}°[/]   speed [b]{self.vel} %[/]   {state}\n{last}")
+        self.refresh_pad()
+
+    # ------------------------------------------------------- game controller
+    def refresh_pad(self) -> None:
+        w = self.query_one("#padinfo", Static)
+        w.set_class(self.pad_armed, "active")
+        if not self.pad_on:
+            w.update(f"[{MUTED}]🎮 no controller · {self.pad_msg}[/]")
+            return
+        if not self.pad_armed:
+            w.update(f"🎮 [b]{self.pad_name}[/b] [{MUTED}]connected · press OPTIONS to arm[/]")
+            return
+        a, m = self.pad_hold
+        held = (f"[{WARN}]● {a} {m:.0%}[/]" if a and self._pad_latch != a else
+                f"[{ERR}]{a}: release to retry[/]" if a else f"[{MUTED}]idle[/]")
+        w.update(f"[b {WARN}]🎮 CONTROLLER ARMED[/] {self.pad_name} · {held}  [{MUTED}]"
+                 f"≤ {self.vel * VEL_MM_S_PER_PCT:g} mm/s · {self.vel * VEL_DEG_S_PER_PCT:g} °/s"
+                 f" · OPTIONS disarms[/]")
+
+    def set_pad_armed(self, on: bool, why: str = "") -> None:
+        on = bool(on and self.pad_on)
+        if on == self.pad_armed:
+            return
+        self.pad_armed = on
+        self._pad_latch = self.pad_hold[0]     # a stick already pushed never starts a move
+        self.app.run_worker(self.app.gamepad.set_armed(on), group="gamepad")
+        txt = ("controller ARMED: sticks move the arm (OPTIONS disarms, ✕ = STOP)" if on
+               else f"controller disarmed{': ' + why if why else ''}")
+        self.app.log_line(f"🎮 {txt}", WARN if on else MUTED, "robot")
+        self.app.notify(f"🎮 {txt}", severity="warning" if on else "information", timeout=3)
+        self.refresh_info()
+
+    def gamepad_event(self, d: dict) -> None:
+        t = d.get("type")
+        if t == "pad":
+            self.pad_on, self.pad_name = bool(d.get("connected")), d.get("name", "")
+            self.pad_msg = d.get("msg") or self.pad_msg
+            if not self.pad_on:
+                self.set_pad_armed(False, "controller disconnected")
+            self.refresh_pad()
+        elif t == "button":
+            name = d.get("name")
+            if name == "stop":                 # always, armed or not
+                self._pad_latch = self.pad_hold[0]
+                self.action_stop()
+            elif name in ("record", "next"):   # probe touches (nothing moves)
+                from .touch_card import TouchCard
+                tc = self.app.query_one(TouchCard)
+                tc.record() if name == "record" else tc.next_target()
+            elif name == "arm":
+                self.set_pad_armed(not self.pad_armed)
+            elif not self.pad_armed:
+                return
+            elif name == "frame":
+                self.action_frame()
+            elif name in ("step+", "step-"):
+                self.action_step(1 if name == "step+" else -1)
+            elif name in ("speed+", "speed-"):
+                self.action_vel(5 if name == "speed+" else -5)
+        elif t == "hold":
+            action, mag = d.get("action"), float(d.get("mag") or 0.0)
+            if action != self._pad_latch:
+                self._pad_latch = None
+            self.pad_hold = (action, mag)
+            if (action and self.pad_armed and self._pad_latch is None
+                    and (self._pad_task is None or self._pad_task.done())):
+                self._pad_task = asyncio.get_running_loop().create_task(self._pad_loop())
+            self.refresh_pad()
+
+    def _vel_cmd(self) -> str:
+        action, mag = self.pad_hold
+        axis, sign = IK_MAP[action]["base" if self.frame == "base" else "cam"]
+        per = VEL_MM_S_PER_PCT if axis in ("x", "y", "z") else VEL_DEG_S_PER_PCT
+        return f"vel {self.frame} {axis} {sign} {self.vel * per * max(mag, 0.15):.2f}"
+
+    async def _pad_loop(self) -> None:
+        """Continuous jog while a motion is held: the agent streams ServoJ
+        (spectra/hw.py VelocityJog, collision look-ahead every 16 ms). This
+        re-sends the held direction every VEL_RESEND_S (the agent's deadman),
+        "vel stop" on release (smooth ramp down). The loop outlives a short
+        release (VEL_LINGER_S): pushing again, or through the dead zone to the
+        other side, just continues the same jog session."""
+        self.pending = True
+        self.refresh_info()
+        stop_sent, t_idle = True, None
+        try:
+            while self.pad_armed:
+                action = self.pad_hold[0]
+                if action and self._pad_latch is None:
+                    t_idle = None
+                    if not self._vel_on:               # (re)start the session
+                        # (robot_request: refused while a command owns the arm; logs +
+                        # notifies a failure)
+                        r = await self.app.robot_request(self._vel_cmd(), motion=True, timeout=5)
+                        if r is None or not r.get("ok"):
+                            self._pad_latch = action      # until the stick is released
+                            self.last = (r or {}).get("msg", "not started")
+                            self.last_ok = False
+                            self.refresh_info()
+                            continue
+                        self._vel_on = True
+                        self.last, self.last_ok = r.get("msg", ""), True
+                        self.refresh_info()
+                    else:
+                        await self.app.robot.send(self._vel_cmd())
+                    stop_sent = False
+                else:
+                    if not stop_sent:
+                        if self._vel_on:
+                            await self.app.robot.send("vel stop")
+                        stop_sent = True
+                    t_idle = t_idle or time.time()
+                    if time.time() - t_idle > VEL_LINGER_S:
+                        break
+                await asyncio.sleep(VEL_RESEND_S)
+        finally:
+            if not stop_sent and self._vel_on:
+                await self.app.robot.send("vel stop")
+            self.pending = False
+            self.refresh_info()
+
+    def vel_event(self, d: dict) -> None:
+        """From the agent: the continuous jog was refused (look-ahead collision)
+        or has ended."""
+        st = d.get("state")
+        if st == "refused":
+            self._pad_latch = self.pad_hold[0]
+            self.last, self.last_ok = d.get("msg", ""), False
+            self.app.notify(d.get("msg", "refused"), severity="error", timeout=6)
+        elif st == "end":
+            self._vel_on = False
+            if not d.get("ok"):
+                self._pad_latch = self.pad_hold[0]
+                self.last, self.last_ok = d.get("msg", ""), False
+        self.refresh_info()
 
     async def action_ik(self, action: str) -> None:
         if self.pending:                     # key repeat while moving: dropped
@@ -157,7 +320,14 @@ class JogPad(Vertical, can_focus=True):
         self.refresh_info()
 
     def action_frame(self) -> None:
-        self.frame = IK_FRAMES[(IK_FRAMES.index(self.frame) + 1) % len(IK_FRAMES)]
+        frames = [f for f in IK_FRAMES if f != "probe" or probe_available()]
+        cur = frames.index(self.frame) if self.frame in frames else -1
+        self.frame = frames[(cur + 1) % len(frames)]
+        if not probe_available() and cur == 0 and not getattr(self, "_probe_hinted", False):
+            self._probe_hinted = True
+            self.app.notify("Probe frame not offered: no probe tip calibration "
+                            "(DATA/probe_calibration/output/tcp.json). Run the probe tip "
+                            "calibration first.", severity="warning", timeout=6)
         self.refresh_info()
 
     def action_step(self, d: int) -> None:
@@ -257,6 +427,9 @@ class RobotTab(Horizontal):
         with VerticalScroll(id="robot-right"):
             yield card(JogPad(id="jogpad"), "Cartesian jog (IK)",
                        "planned + collision-checked before moving")
+            from .touch_card import TouchCard
+            yield card(TouchCard(id="touchcard"), "Probe touches",
+                       "validation · tip on each target, robot state recorded")
 
     def on_mount(self) -> None:
         self.refresh_poses()

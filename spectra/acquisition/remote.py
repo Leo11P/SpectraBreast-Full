@@ -118,6 +118,15 @@ JOBS_DIR = ".cache/spectra_jobs"           # on simba, under $HOME: <jobid>.{pid
 TARGET, SECTION = "Mufasa", "mufasa"       # set by load_settings()
 # Always downloaded with the stages' results: the timing of the run (spectra/timing.py).
 ALWAYS_PULL = ("validation/timing/*",)
+# Downloaded when the job ran vision: what the Rerun quick look of the result
+# needs (spectra/vision/quicklook.py QUICKLOOK_FILES; the light preview cloud,
+# not the ~200 MB cloud.npz)
+VISION_QUICKLOOK_PULL = ("vision/cloud_preview.npz", "vision/camera_poses_output_frame.npy",
+                         "vision/intrinsics_original_frame.npy",
+                         "vision/reconstruction_metadata.json")
+# Live view of the running job: its log is read incrementally while waiting
+LOG_POLL_S = 3                 # simba: poll period while streaming the log
+LOG_CHUNK = 262144             # bytes read per poll at most
 
 
 def _phase(key, text="", **info):
@@ -757,6 +766,8 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # root holds the mast3r/ clone, which would shadow the real `mast3r` package.
 {offline}export PYTHONPATH={q(posixpath.join(r['repo_dir'], '.pkg'))}
 export SPECTRA_DEFAULT_CONFIG={q(run_config)}
+# progress lines (__PHASE__) in the log: this PC relays them to the TUI while it waits
+export SPECTRA_PHASES=1 PYTHONUNBUFFERED=1
 {q(py)} -P -m spectra {command} --config {q(run_config)}{extra}
 """
 
@@ -944,27 +955,56 @@ def submit(config_path=DEFAULT_CONFIG, *, stages=None, overrides=None,
         print(f"[remote] waiting for job {jobid} (poll {r['poll_s']}s; Ctrl-C or closing "
               f"the terminal stops waiting here, the job keeps running on {TARGET}"
               + (" and the results are still downloaded)" if watcher else ")"))
-        state = wait_job(client, r, jobid, verbose=True)
-        _, tail, _ = run_cmd(client, r, f"tail -n 30 {log_path(r, job_dir, jobid)} 2>/dev/null")
-        if tail:
-            print("--- last lines of the job log ---\n" + tail + "\n---")
+        state = wait_job(client, r, jobid, verbose=True, log=log_path(r, job_dir, jobid))
+        if state not in ("COMPLETED",):           # the log was streamed; its end again on failure
+            _, tail, _ = run_cmd(client, r, f"tail -n 30 {log_path(r, job_dir, jobid)} 2>/dev/null")
+            if tail:
+                print("--- last lines of the job log ---\n" + tail + "\n---")
         print(f"[remote] results on {TARGET}: {r_sample}")
         if not pull:
             return jobid, state
         _phase("pull", "downloading the results")
+        local_dir = None
         if watcher:
             print(f"[remote] download in the background (log: {watcher['log']}) ...")
             done = wait_marker(watcher["done"], timeout_s=3600)
             if done:
                 print(f"[remote] downloaded {done.get('n_files', 0)} files into "
                       f"{done.get('local_dir')}" + (f" ({done['error']})" if done.get("error") else ""))
+                local_dir = done.get("local_dir")
             else:
                 print(f"[remote] the download is still running in the background: {watcher['log']}")
         else:
-            finish(client, sftp, r, spec, state)
+            local_dir = finish(client, sftp, r, spec, state)[1]
+        if local_dir and "vision" in stages and not validate_all and state == "COMPLETED":
+            quicklook(os.path.join(local_dir, "vision"), paths["vision"])
         return jobid, state
     finally:
         client.close()
+
+
+def quicklook(vision_dir, sample_dir):
+    """The downloaded vision result into Rerun, like the HF Space quick look:
+    its own recording + the point cloud placed in the live cell (robot base
+    frame). Needs the spectra package (not when this script runs standalone)."""
+    _phase("visualize", "sending the reconstruction to Rerun …")
+    try:
+        from spectra.vision import quicklook as ql
+    except ImportError as exc:
+        print(f"[remote] Rerun quick look skipped ({exc})")
+        return None
+    if not ql.available(vision_dir):
+        print(f"[remote] Rerun quick look skipped: no point cloud in {vision_dir}")
+        return None
+    try:
+        out = ql.run(vision_dir, sample_dir, log=lambda m: print(f"[quicklook] {m}", flush=True))
+        print(f"[remote] reconstruction in Rerun: {out['points']:,} points, {out['views']} views, "
+              f"{out['frame']}" + (" — also placed in the live cell" if out.get("in_cell") else "")
+              + f" (saved {out['rrd']})", flush=True)
+        return out
+    except Exception as exc:
+        print(f"[remote] Rerun quick look failed: {type(exc).__name__}: {exc}", flush=True)
+        return None
 
 
 def log_path(r, job_dir, jobid):
@@ -997,20 +1037,115 @@ def cancel(config_path, jobid, overrides=None):
         client.close()
 
 
-def wait_job(client, r, jobid, verbose=False):
-    """Polls the job until it ends; returns its final state."""
+class LogTail:
+    """Reads the job log on the remote host incrementally while waiting: new
+    lines are printed here (prefixed), the job's own `__PHASE__` lines are
+    relayed to the TUI's Progress card, with the GPU load and the elapsed time.
+    One SSH command per poll."""
+
+    def __init__(self, client, r, path, jobid):
+        self.client, self.r, self.path, self.jobid = client, r, path, jobid
+        self.off, self.buf = 0, ""
+        self.last_phase = None             # the job's latest __PHASE__ (dict)
+        self.t_run = None
+        self.gpu = ""
+
+    def poll(self):
+        q = shlex.quote(self.path)
+        gpu = ("; nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
+               "--format=csv,noheader,nounits 2>/dev/null | head -1"
+               if self.r.get("kind") == "direct" else "")
+        # __END__ right after the chunk: run_cmd strips the output, and whether
+        # the chunk ends with a newline (a complete line) must survive that
+        cmd = (f"s=$(stat -c %s {q} 2>/dev/null || echo 0); echo \"__SIZE__ $s\"; "
+               f"if [ \"$s\" -gt {self.off} ]; then tail -c +{self.off + 1} {q} | "
+               f"head -c {LOG_CHUNK}; fi; printf __END__{gpu}")
+        try:
+            _, out, _ = run_cmd(self.client, self.r, cmd)
+        except Exception:
+            return
+        head, _, rest = out.partition("\n")
+        if not head.startswith("__SIZE__"):
+            return
+        size = int(head.split()[-1] or 0)
+        text, _, g = rest.partition("__END__")
+        if size < self.off:                       # log rewritten: start over
+            self.off, self.buf = 0, ""
+            return
+        self.off = min(size, self.off + LOG_CHUNK)
+        if g.strip():
+            try:
+                u, used, tot = [float(v) for v in g.strip().split(",")[:3]]
+                self.gpu = f"GPU {u:.0f}% · {used / 1024:.1f}/{tot / 1024:.0f} GB"
+            except ValueError:
+                pass
+        self._lines(text)
+        self._relay()
+
+    def _lines(self, text):
+        data = self.buf + text
+        parts = data.replace("\r\n", "\n").split("\n")
+        self.buf = parts.pop()                    # partial last line
+        bars = []
+        for raw in parts:
+            for line in raw.split("\r"):         # progress bars redraw with \r
+                line = line.rstrip()
+                if not line:
+                    continue
+                if line.startswith("__PHASE__"):
+                    try:
+                        ph = json.loads(line[9:])
+                    except ValueError:
+                        continue
+                    # the job's own plan / end would reset or close this PC's stepper
+                    if ph.get("phase") not in ("plan", "done"):
+                        ph.pop("steps", None)
+                        self.last_phase = ph
+                    if ph.get("text"):
+                        print(f"  [{TARGET}] ▸ {ph['text']}", flush=True)
+                elif "%|" in line:                # tqdm: only the latest redraw
+                    bars.append(line)
+                else:
+                    print(f"  [{TARGET}] {line}", flush=True)
+        if bars:
+            print(f"  [{TARGET}] {bars[-1]}", flush=True)
+
+    def _relay(self):
+        if self.t_run is None:
+            return
+        el = int(time.time() - self.t_run)
+        tail = " · ".join(x for x in (self.gpu, f"{el // 60}m{el % 60:02d}s") if x)
+        ph = dict(self.last_phase or {"phase": "mufasa", "text": f"job {self.jobid} running",
+                                      "sub": "running", "jobid": self.jobid})
+        ph["text"] = f"{TARGET}: {ph.get('text') or ph.get('phase')}  ({tail})"
+        if os.environ.get("SPECTRA_PHASES"):
+            print("__PHASE__" + json.dumps(ph, default=str), flush=True)
+
+
+def wait_job(client, r, jobid, verbose=False, log=None):
+    """Polls the job until it ends; returns its final state. With ``log``
+    (the job log path on the remote host) and ``verbose``, the log is shown
+    here as it grows and the job's progress goes to the TUI."""
     last, state, unknown = None, "UNKNOWN", 0
+    tail = LogTail(client, r, log, jobid) if (verbose and log) else None
+    poll = int(r["poll_s"])
+    if tail is not None and r.get("kind") == "direct":
+        poll = min(poll, LOG_POLL_S)
     while True:
         state = job_state(client, r, jobid)
         if verbose and state != last:
             print(f"  [{time.strftime('%H:%M:%S')}] {state}", flush=True)
             _phase("mufasa", f"job {jobid}: {state}", sub=state.lower(), jobid=jobid)
             last = state
+            if tail is not None and state == "RUNNING":
+                tail.t_run = time.time()
+        if tail is not None and state not in ("PENDING", "UNKNOWN"):
+            tail.poll()
         # UNKNOWN right after sbatch can be a short accounting delay
         unknown = unknown + 1 if state == "UNKNOWN" else 0
         if state in TERMINAL_STATES or unknown >= 3:
             break
-        time.sleep(int(r["poll_s"]))
+        time.sleep(poll)
     if state == "UNKNOWN":
         print(f"[remote] warning: cannot read the state of job {jobid} "
               + ("" if r.get("kind") == "direct" else "(check mufasa.slurm_bin_dirs)")
@@ -1064,10 +1199,18 @@ def finish(client, sftp, r, spec, state):
         patterns = [p for p in r["pull_patterns"]
                     if p.split("/")[0] in stages or "/" not in p or p in ALWAYS_PULL]
         patterns += [p for p in ALWAYS_PULL if p not in patterns]
+        if "vision" in stages:
+            patterns += [p for p in VISION_QUICKLOOK_PULL if p not in patterns]
         local = os.path.join(paths["results_root"], date, sample,
                              spec.get("model") or model_of(
                                  load_settings(spec["config"], spec["overrides"])[0]))
         n = pull_selected(sftp, spec["r_sample"], local, patterns)
+        if "vision" in stages and not os.path.exists(os.path.join(local, "vision", "cloud_preview.npz")):
+            # run made before the vision stage wrote the light preview: the full cloud
+            # (~200 MB, seconds on the cell LAN) so the quick look has something to show
+            print("[remote] no vision/cloud_preview.npz on the job host: downloading the "
+                  "full vision/cloud.npz for the Rerun quick look", flush=True)
+            n += pull_selected(sftp, spec["r_sample"], local, ["vision/cloud.npz"])
         print(f"[remote] downloaded {n} files into {local} "
               f"(mufasa.pull_patterns of {' + '.join(stages)}: {patterns})")
     if tfile:
