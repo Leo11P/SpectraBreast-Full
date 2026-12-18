@@ -274,7 +274,10 @@ class ViewerAgent(LineAgent):
         self.on_stats = on_stats
         self.stats: dict = {}
         self.t_stats = 0.0
-        self.camera_paused = False
+        # The live viewer does NOT hold the camera unless asked (ctrl+l in the
+        # TUI): the camera stays free for commands, Vimba X Viewer, other tools.
+        self.live_camera = False
+        self.camera_paused = True
 
     def argv(self):
         return [sys.executable, "-m", "spectra.live_viewer", "--control"] + (
@@ -300,6 +303,9 @@ class ViewerAgent(LineAgent):
         return await self.request("camera pause", timeout=12)
 
     async def resume_camera(self) -> dict:
+        """Gives the camera back to the live view, only if the live camera is on."""
+        if not self.live_camera:
+            return {"ok": True, "msg": "camera left free (live camera off, ctrl+l turns it on)"}
         self.camera_paused = False
         if not self.alive:
             return {"ok": True, "msg": "viewer not running"}
