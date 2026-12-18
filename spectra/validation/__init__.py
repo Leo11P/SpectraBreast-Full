@@ -11,6 +11,8 @@ Modalities (one per protocol phase):
                   corners reconstructed by vision — reprojection (px, mm), TRE
                   3D, in plane and in depth. Needs the sample's HSI cube
                   (DATA/input_registration/); skipped without it unless asked for.
+    robot         Phase 3: the coordinates in the robot base frame {B}, touched
+                  with the probe (robot.py). Never part of the default run.
 
 Steps:
 
@@ -21,6 +23,12 @@ Steps:
              the summary
     summary  every validated sample, every model, under RESULTS ->
              RESULTS/_validation/<modality>_summary.xlsx (one row per sample and model)
+
+Steps of --modality robot (here, never on Mufasa):
+
+    targets  marker centres and bersagli (a) RGB / (b) HSI brought from {M} to {B}
+             with the B_T_M of the pipeline -> validation/robot/targets_base.json
+             (the robot does not move)
 
 Settings: ``validation:`` in the unified config. Data, fixed layout:
 
@@ -37,12 +45,22 @@ from typing import Any, Optional
 
 MODALITIES = ("vision", "registration")
 STEPS = ("run", "summary")
+ROBOT = "robot"
+ROBOT_STEPS = ("targets",)
+ALL_MODALITIES = MODALITIES + (ROBOT,)
 
 
 def plan(modality: Optional[str] = None, step: Optional[str] = None) -> list[tuple[str, str]]:
     """[(modality, step)] to run. Raises ValueError on a wrong combination."""
-    if modality is not None and modality not in MODALITIES:
-        raise ValueError(f"--modality must be one of {list(MODALITIES)}, got {modality!r}")
+    if modality is not None and modality not in ALL_MODALITIES:
+        raise ValueError(f"--modality must be one of {list(ALL_MODALITIES)}, got {modality!r}")
+    if modality == ROBOT:
+        step = step or ROBOT_STEPS[0]
+        if step not in ROBOT_STEPS:
+            raise ValueError(f"--modality robot takes one of {list(ROBOT_STEPS)}, got {step!r}")
+        return [(ROBOT, step)]
+    if step in ROBOT_STEPS:
+        raise ValueError(f"step {step!r} needs --modality robot")
     step = step or "run"
     if step not in STEPS:
         raise ValueError(f"step must be one of {list(STEPS)}, got {step!r}")

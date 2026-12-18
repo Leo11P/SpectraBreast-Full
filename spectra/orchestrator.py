@@ -525,6 +525,13 @@ def run_registration_stage(
     dt = time.time() - t0
     print(f"[orchestrator] Registration finished in {dt:.1f}s")
     result["elapsed_s"] = dt
+    if not dry_run and cfg.registration.mode != "batch":
+        # marker frame -> robot base: T_base_marker.json in the vision run and the
+        # spectral cloud in {B} next to the {M} one (never fatal)
+        from .base_frame import export_after_registration
+
+        result["base_frame"] = export_after_registration(
+            cfg, Path(cfg.registration.paths.mesh).parent, cfg.registration.paths.output_dir, sample)
     return result
 
 
