@@ -5,7 +5,8 @@ rerun_viz.py
 Rerun logging helpers for the FR5 robot, used by pipeline_viz.py during an
 acquisition: URDF joint transforms, flange camera frame + pinhole, the
 end-effector geometry of the collision checks (camera box and/or the CAD meshes
-of acquisition.end_effector, probe tip frame), floor grid, URDF mesh check.
+of acquisition.end_effector and the probe tip frame, under world/tool), URDF mesh check (the floor is
+rerun_hub.log_floor).
 
 Module-level values below are defaults; pipeline_viz.py overwrites them from
 default.yaml[acquisition] before logging. Does NOT import rerun at module
@@ -21,7 +22,6 @@ import numpy as np
 # ============ defaults (overwritten by pipeline_viz from default.yaml[acquisition]) ============
 URDF_PATH = None
 POLL_HZ = 15
-SHOW_FLOOR = True
 SHOW_CAMERA_FRAME = True
 SHOW_COLLISION_BOXES = True
 MIN_Z_MM = 120.0
@@ -29,15 +29,16 @@ T_CAM2GRIPPER = np.eye(4)
 PINHOLE_K = None                  # 3x3 intrinsics for the live pinhole (None = generic guess)
 CAM_PINHOLE_DISTANCE_M = 0.075
 COLLISION_EDGE_RADIUS_M = 0.0015  # collision box border (Boxes3D)
-FLOOR_LINE_RADIUS_M = -1.5        # floor grid lines (negative = screen px)
 PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
 PROBE_TIP_FLANGE_M = None         # probe tip in the flange frame (m), None = no probe mounted
+PROBE_TIP_FLANGE_R = None         # its orientation (3x3, tcp.json), None = the flange axes
 TOOL_MESH_COLOR = [255, 165, 0, 90]   # end-effector CAD meshes (semi-transparent)
 PROBE_TIP_AXIS_M = 0.02           # length of the probe tip axes
 
 PACKAGE_PREFIX = "package://fairino_description/"
 JOINT_NAMES = ("j1", "j2", "j3", "j4", "j5", "j6")
 WORLD_ROOT = "world"  # root of the 3D entities in the Rerun viewer
+TOOL_ROOT = f"{WORLD_ROOT}/tool"   # end-effector CAD + probe tip: shown in every cell layout
 
 
 def rerun_executable():
@@ -84,28 +85,6 @@ def _check_urdf_meshes(urdf_path):
         )
 
 
-def _log_floor(min_z_mm, extent_m=1.5):
-    import rerun as rr
-
-    z = float(min_z_mm) / 1000.0
-    s = extent_m
-    grid = []
-    n = 10
-    step = 2 * s / n
-    for i in range(n + 1):
-        t = -s + i * step
-        grid.append([[t, -s, z], [t, s, z]])
-        grid.append([[-s, t, z], [s, t, z]])
-    rr.log(
-        f"{WORLD_ROOT}/floor",
-        # Grid is defined in base_link coordinates; declare the frame so it
-        # resolves to the view target (same fix as arucos/collision box).
-        rr.CoordinateFrame("base_link"),
-        rr.LineStrips3D(grid, colors=[[180, 180, 180, 120]], radii=FLOOR_LINE_RADIUS_M),
-        static=True,
-    )
-
-
 def _log_joint_transforms(urdf_tree, joints_deg):
     import rerun as rr
 
@@ -146,11 +125,68 @@ def _frame_name(name):
     return "ee_" + "".join(c if c.isalnum() else "_" for c in name.lower())
 
 
+def log_tool(T_flange, meshes, tip_flange_m=None, tip_flange_R=None):
+    """The end-effector as it is mounted (acquisition.end_effector): the CAD
+    meshes (probe + flange connector + camera, ...) and the probe tip frame,
+    under world/tool. Never hidden by a cell layout (unlike world/collision),
+    so the live viewer and the acquisition draw them on the same entities.
+
+    T_flange: the flange (controller tool 0) in wrist3_link (4x4, m).
+    meshes: [(name, vertices_m [N,3], faces [M,3])] in the flange frame.
+    tip_flange_m: probe tip in the flange (m), None = no probe.
+    tip_flange_R: its orientation in the flange (3x3, tcp.json), None = the flange axes.
+    Meshes are logged once (static); only the transforms are re-logged."""
+    import rerun as rr
+
+    T_flange = np.asarray(T_flange, float)
+    for name, V, F in meshes:
+        frame = _frame_name(name)
+        entity = f"{TOOL_ROOT}/{frame[3:]}"
+        rr.log(entity, rr.Transform3D(translation=T_flange[:3, 3], mat3x3=T_flange[:3, :3],
+                                      parent_frame="wrist3_link", child_frame=frame),
+               static=True)
+        if frame not in _LOGGED_MESHES:
+            # older runs drew it under world/collision (hidden in the live cell)
+            rr.log(f"{WORLD_ROOT}/collision/{frame[3:]}", rr.Clear(recursive=True), static=True)
+            rr.log(f"{entity}/mesh", rr.CoordinateFrame(frame),
+                   rr.Mesh3D(vertex_positions=np.asarray(V, np.float32),
+                             triangle_indices=np.asarray(F, np.uint32),
+                             albedo_factor=TOOL_MESH_COLOR),
+                   static=True)
+            _LOGGED_MESHES.add(frame)
+    if tip_flange_m is not None:
+        R_tip = np.eye(3) if tip_flange_R is None else np.asarray(tip_flange_R, float)
+        T_tip = T_flange @ np.block([[R_tip, np.asarray(tip_flange_m, float).reshape(3, 1)],
+                                     [np.zeros((1, 3)), np.ones((1, 1))]])
+        entity = f"{TOOL_ROOT}/probe_tip"
+        rr.log(entity, rr.Transform3D(translation=T_tip[:3, 3], mat3x3=T_tip[:3, :3],
+                                      parent_frame="wrist3_link", child_frame="probe_tip"),
+               static=True)
+        if "probe_tip" not in _LOGGED_MESHES:
+            rr.log(f"{WORLD_ROOT}/collision/probe_tip", rr.Clear(recursive=True), static=True)
+            L = PROBE_TIP_AXIS_M
+            rr.log(f"{entity}/axes", rr.CoordinateFrame("probe_tip"),
+                   rr.Arrows3D(origins=[[0, 0, 0]] * 3, vectors=[[L, 0, 0], [0, L, 0], [0, 0, L]],
+                               colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+                               labels=["", "", "probe tip"]),
+                   static=True)
+            _LOGGED_MESHES.add("probe_tip")
+
+
+def _log_tool(col_model):
+    """log_tool() for the collision model's end effector (mesh bodies, placed
+    on the flange with its T_flange2tcp) + PROBE_TIP_FLANGE_M."""
+    if not hasattr(col_model, "tool_bodies_in_flange"):
+        return
+    meshes = [(name, *geom) for name, kind, _T, geom in col_model.tool_bodies_in_flange()
+              if kind == "mesh"]
+    if meshes or PROBE_TIP_FLANGE_M is not None:
+        log_tool(col_model.T_flange2tcp, meshes, PROBE_TIP_FLANGE_M, PROBE_TIP_FLANGE_R)
+
+
 def _log_collision_boxes(col_model, joints_deg):
-    """End-effector geometry used by the collision checker (FCL), attached to
-    wrist3_link: the camera box (Boxes3D) and/or the CAD meshes (Mesh3D, logged
-    once as static data, only their transform is updated), plus the probe tip
-    frame when a probe is mounted."""
+    """The camera collision box used by the collision checker (FCL), attached
+    to wrist3_link (the CAD meshes and the probe tip: _log_tool / log_tool)."""
     import rerun as rr
 
     del joints_deg  # pose follows wrist3_link via the URDF TF tree
@@ -160,6 +196,8 @@ def _log_collision_boxes(col_model, joints_deg):
         T_center, half = col_model.camera_box_in_flange()
         bodies = [("camera_box", "box", T_center, half)]
     for name, kind, T, geom in bodies:
+        if kind != "box":
+            continue
         frame = _frame_name(name)
         entity = f"{WORLD_ROOT}/collision/{frame[3:]}"
         rr.log(
@@ -174,44 +212,21 @@ def _log_collision_boxes(col_model, joints_deg):
                 child_frame=frame,
             ),
         )
-        if kind == "box":
-            rr.log(
-                entity,
-                # The box lives in the frame defined by the Transform3D above.
-                # Declare it so Rerun resolves the box to base_link; without
-                # CoordinateFrame the Boxes3D falls into an implicit frame,
-                # which is disconnected -> "No transform path ... to base_link".
-                rr.CoordinateFrame(frame),
-                rr.Boxes3D(
-                    half_sizes=np.asarray(geom).tolist(),
-                    colors=[255, 165, 0, 55],
-                    fill_mode=rr.components.FillMode.Solid,
-                    radii=COLLISION_EDGE_RADIUS_M,
-                    labels=["camera collision"],
-                ),
-            )
-        elif frame not in _LOGGED_MESHES:
-            V, F = geom
-            rr.log(f"{entity}/mesh", rr.CoordinateFrame(frame),
-                   rr.Mesh3D(vertex_positions=np.asarray(V, np.float32),
-                             triangle_indices=np.asarray(F, np.uint32),
-                             albedo_factor=TOOL_MESH_COLOR),
-                   static=True)
-            _LOGGED_MESHES.add(frame)
-    if PROBE_TIP_FLANGE_M is not None:
-        T_tip = col_model.T_flange2tcp @ np.block([[np.eye(3), np.asarray(PROBE_TIP_FLANGE_M, float).reshape(3, 1)],
-                                                   [np.zeros((1, 3)), np.ones((1, 1))]])
-        entity = f"{WORLD_ROOT}/collision/probe_tip"
-        rr.log(entity, rr.Transform3D(translation=T_tip[:3, 3], mat3x3=T_tip[:3, :3],
-                                      parent_frame="wrist3_link", child_frame="probe_tip"))
-        if "probe_tip" not in _LOGGED_MESHES:
-            L = PROBE_TIP_AXIS_M
-            rr.log(f"{entity}/axes", rr.CoordinateFrame("probe_tip"),
-                   rr.Arrows3D(origins=[[0, 0, 0]] * 3, vectors=[[L, 0, 0], [0, L, 0], [0, 0, L]],
-                               colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]],
-                               labels=["", "", "probe tip"]),
-                   static=True)
-            _LOGGED_MESHES.add("probe_tip")
+        rr.log(
+            entity,
+            # The box lives in the frame defined by the Transform3D above.
+            # Declare it so Rerun resolves the box to base_link; without
+            # CoordinateFrame the Boxes3D falls into an implicit frame,
+            # which is disconnected -> "No transform path ... to base_link".
+            rr.CoordinateFrame(frame),
+            rr.Boxes3D(
+                half_sizes=np.asarray(geom).tolist(),
+                colors=[255, 165, 0, 55],
+                fill_mode=rr.components.FillMode.Solid,
+                radii=COLLISION_EDGE_RADIUS_M,
+                labels=["camera collision"],
+            ),
+        )
 
 
 def _log_camera_frame(col_model, joints_deg):

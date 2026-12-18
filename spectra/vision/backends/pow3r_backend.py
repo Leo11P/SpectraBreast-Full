@@ -51,7 +51,7 @@ def _import_pow3r():
     if not (root / "pow3r").is_dir() or not (root / "dust3r" / "dust3r").is_dir():
         raise RuntimeError(f"Pow3R code not found in {root}: git clone --recursive "
                            "https://github.com/naver/pow3r there (README §1.2), then "
-                           "bash Setup_env.sh pow3r.")
+                           "bash spectra/scripts/2RunOnMufasa/Setup_env.sh pow3r.")
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
     import pow3r.tools.path_to_dust3r  # noqa: F401  (puts pow3r/dust3r first on sys.path)
@@ -97,7 +97,7 @@ def run_pow3r(cfg: ReconstructionConfig, inputs: BackendInputs) -> RawReconstruc
     ckpt_path = Path(pcfg.checkpoint).expanduser() if pcfg.checkpoint else default_checkpoint()
     if not ckpt_path.is_file():
         raise RuntimeError(f"Pow3R checkpoint not found: {ckpt_path}. Download it with "
-                           f"bash Setup_env.sh pow3r (or from {CHECKPOINT_URL}).")
+                           f"bash spectra/scripts/2RunOnMufasa/Setup_env.sh pow3r (or from {CHECKPOINT_URL}).")
     fix_rays = {"full": "full", "rays": True, "off": False}[pcfg.fix_rays]
 
     def infer_pairs(pairs, K_net, T_gt):

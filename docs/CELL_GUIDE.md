@@ -61,8 +61,8 @@ can be started before the robot or the camera is on:
 4. **Network** (once per plug-in / reboot), in any terminal, or **⇅ NetSet** in the TUI:
 
    ```
-   sudo scripts/net_up.sh                                              # macOS / Ubuntu
-   powershell -ExecutionPolicy Bypass -File scripts\net_up.ps1         # Windows, as administrator
+   sudo spectra/scripts/net_up.sh                                              # macOS / Ubuntu
+   powershell -ExecutionPolicy Bypass -File spectra\scripts\net_up.ps1         # Windows, as administrator
    ```
 
    Puts the laptop on the robot subnet (`192.168.58.50` → robot `192.168.58.2`)
@@ -86,8 +86,8 @@ can be started before the robot or the camera is on:
 4. Network back to normal:
 
    ```
-   sudo scripts/net_down.sh                                            # macOS / Ubuntu
-   powershell -ExecutionPolicy Bypass -File scripts\net_down.ps1       # Windows, as administrator
+   sudo spectra/scripts/net_down.sh                                            # macOS / Ubuntu
+   powershell -ExecutionPolicy Bypass -File spectra\scripts\net_down.ps1       # Windows, as administrator
    ```
 
    (On macOS unplugging the adapter or rebooting does the same.)
@@ -298,13 +298,13 @@ to re-run vision/registration on a sample already acquired.
 | Symptom | Fix |
 |---|---|
 | *No route to host* | Local Network permission of the terminal app; restart hsl/herdr from it |
-| net/robot red | `sudo scripts/net_up.sh` / `scripts\net_up.ps1` (adapter re-plugged or reboot) |
+| net/robot red | `sudo spectra/scripts/net_up.sh` / `spectra\scripts\net_up.ps1` (adapter re-plugged or reboot) |
 | net/camera red | the "GC1020C Camera" network service must be active on the adapter |
 | robot red, port 20003 | controller still booting, or cable; check its LED on the switch |
 | safety code ≠ 0 | clear errors in the web UI, or `spectra acquire reset` |
 | camera: incomplete frames | `acquisition.camera.gc1020c.packet_size: 1500` |
 | camera busy | another program streams from it (Vimba/arv viewer, another TUI command) |
-| collision / viz missing URDF | `uv run python scripts/get_fairino_urdf.py` (pinned files from Fairino's GitHub) |
+| collision / viz missing URDF | `uv run python spectra/scripts/get_fairino_urdf.py` (pinned files from Fairino's GitHub) |
 | ROBOT amber "agent connecting…" for long | the controller answers ping but not RPC: still booting, or another program holds it; see 5 Logs → agent |
 | CAMERA stays amber after a command | the viewer could not take the camera back: **v** restarts it |
 | MUFASA red | Polimi LAN / VPN, and `mufasa.ssh_key_path` must exist **on this PC** |

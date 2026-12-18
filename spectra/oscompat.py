@@ -147,10 +147,10 @@ def iface_of_addr(addr: str) -> str | None:
 def net_fix_hint() -> str:
     """The command that puts this PC on the robot + camera subnets."""
     if WINDOWS:
-        return r"run scripts\net_up.ps1 as administrator (or NetSet in the TUI)"
+        return r"run spectra\scripts\net_up.ps1 as administrator (or NetSet in the TUI)"
     if LINUX:
-        return "sudo scripts/net_up.sh (or NetSet in the TUI)"
-    return "sudo scripts/net_up.sh"
+        return "sudo spectra/scripts/net_up.sh (or NetSet in the TUI)"
+    return "sudo spectra/scripts/net_up.sh"
 
 
 # ---------------------------------------------------------------- open things
@@ -179,7 +179,7 @@ def net_up_command(repo) -> tuple[list[str], str]:
     """(argv, what the user will see) that runs the net_up script of this OS
     with administrator rights from a GUI (the TUI has no terminal for sudo)."""
     from pathlib import Path
-    scripts = Path(repo) / "scripts"
+    scripts = Path(repo) / "spectra" / "scripts"
     if WINDOWS:
         ps1 = str(scripts / "net_up.ps1")
         log = os.path.join(os.environ.get("TEMP", str(Path.home())), "spectra_net_up.log")
@@ -218,5 +218,5 @@ def no_route_hint() -> str:
     if MACOS:
         return "no route: Local Network permission of the terminal app?"
     if WINDOWS:
-        return r"no route: adapter unplugged? re-run scripts\net_up.ps1"
-    return "no route: adapter unplugged? re-run sudo scripts/net_up.sh"
+        return r"no route: adapter unplugged? re-run spectra\scripts\net_up.ps1"
+    return "no route: adapter unplugged? re-run sudo spectra/scripts/net_up.sh"

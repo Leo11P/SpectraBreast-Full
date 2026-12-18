@@ -187,6 +187,19 @@ def default_hsi_hdr_path(data_root: Path, sample: str) -> Path:
     return registration_input_dir(data_root, sample) / f"{sample}_raw.hdr"
 
 
+def default_hsi_intrinsics_path(cfg) -> Path:
+    """intrinsics_opencv.json written by `spectra calibrate hsi` (same rule as
+    spectra/calibration/hsi_intrinsics.paths)."""
+    hsi = cfg.calibration.hsi if cfg.calibration is not None else None
+    if hsi is not None and hsi.output_dir:
+        out = Path(hsi.output_dir).expanduser()
+    else:
+        data = (Path(hsi.data_dir).expanduser() if hsi is not None and hsi.data_dir
+                else Path(cfg.data_root) / "HSI_calibration")
+        out = data / "output" / "intrinsics"
+    return out.resolve() / "intrinsics_opencv.json"
+
+
 def default_liveview_png_path(data_root: Path, sample: str) -> Path:
     return registration_input_dir(data_root, sample) / f"{sample}_raw.png"
 
@@ -427,6 +440,10 @@ def resolve_unified_paths(
         overrides["registration.paths.liveview_png"] = str(
             default_liveview_png_path(cfg.data_root, sample)
         )
+
+    # ------- PnP: the HSI intrinsics of `spectra calibrate hsi` --------------
+    if _is_unset(cfg.registration.pnp.intrinsics):
+        overrides["registration.pnp.intrinsics"] = str(default_hsi_intrinsics_path(cfg))
 
     # ------- marker geometry: one source of truth -------------------------
     # The HSI cube and the 3D reconstruction see the SAME physical markers.

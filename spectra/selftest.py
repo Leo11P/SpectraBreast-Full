@@ -16,6 +16,10 @@ cell, or before a long acquisition. Groups:
 `safe` = every group except motion; `all` = everything. A test whose device
 is unreachable is SKIPPED with the reason, not failed.
 
+With a Rerun viewer open (the TUI keeps one) or --viz, the run is also recorded
+in Rerun: robot, camera frames, latency / motion plots, live checklist
+(spectra/selftest_viz.py; --no-viz to skip).
+
 With --json every test prints `__TEST__{"id", "status": "run"}` when it starts
 and `__TEST__{"id", "status": pass|fail|skip|error, "msg", "metrics", "s"}`
 when it ends (the TUI table reads them); a summary is saved to
@@ -39,6 +43,7 @@ from pathlib import Path
 from typing import Callable
 
 from .oscompat import child_env
+from .selftest_viz import VIZ
 
 REPO = Path(__file__).resolve().parent.parent
 CFG = REPO / "configs" / "default.yaml"
@@ -109,6 +114,7 @@ class Ctx:
                if any(st["error"]) else "")
         if why:
             raise Skip(f"not moving: {why}")
+        VIZ.watch_robot(self.acq)            # Rerun: joints / TCP speed / flange path
 
     def camera_up(self):
         if "camera" not in self._probe:
@@ -164,7 +170,8 @@ def t_config(ctx):
     from .config import load_unified_config
     from .orchestrator import run_model
     cfg = load_unified_config(CFG)
-    where = "Mufasa" if (cfg.mufasa is not None and cfg.mufasa.enabled) else "this PC"
+    where = ("simba" if (cfg.simba is not None and cfg.simba.enabled) else
+             "Mufasa" if (cfg.mufasa is not None and cfg.mufasa.enabled) else "this PC")
     return f"sample {cfg.sample_name}, model {run_model(cfg)}, stages {'→'.join(cfg.stages)}, " \
            f"compute on {where}", {"stages": list(cfg.stages)}
 
@@ -187,13 +194,21 @@ def t_acq_config(ctx):
     if cam not in ("realsense", "gc1020c"):
         problems.append(f"camera.type {cam!r}")
     vel = float((acq.get("robot") or {}).get("vel", 0))
-    if not 0 < vel <= 30:
-        problems.append(f"robot.vel {vel} % (keep it ≤ 30)")
+    if not 0 < vel <= 100:
+        problems.append(f"robot.vel {vel} % (must be in (0, 100])")
+    for k, (lo, hi) in (("max_acc_deg_s2", (10, 1000)), ("max_jerk_deg_s3", (10, 5000)),
+                        ("blend_ms", (0, 500))):
+        v = (acq.get("motion") or {}).get(k)
+        if v is not None and not lo <= float(v) <= hi:
+            problems.append(f"motion.{k} {v} (must be in [{lo}, {hi}])")
     if n < 2:
         problems.append(f"only {n} views")
     if problems:
         raise AssertionError("; ".join(problems))
-    return f"{len(layers)} layers, {n} views, camera {cam}, robot.vel {vel:g} %", \
+    mo = acq.get("motion") or {}
+    smooth = ("smooth" if mo.get("smooth", True) else "NOT smoothed")
+    return f"{len(layers)} layers, {n} views, camera {cam}, robot.vel {vel:g} %" \
+           + (" (fast)" if vel > 30 else "") + f", joints {smooth}", \
            {"views": n, "layers": len(layers)}
 
 
@@ -237,7 +252,7 @@ def t_urdf(ctx):
     acq = REPO / "spectra" / "acquisition"
     urdf = acq / "fairino_description" / "urdf" / "fairino5_v6.urdf"
     if not urdf.exists():
-        raise AssertionError("URDF missing: scripts/get_fairino_urdf.sh")
+        raise AssertionError("URDF missing: spectra/scripts/get_fairino_urdf.sh")
     import re
     text = urdf.read_text(encoding="utf-8")
     meshes = re.findall(r'filename="package://([^"]+)"', text)
@@ -247,12 +262,12 @@ def t_urdf(ctx):
     painted = urdf.with_name("fairino5_v6_painted.urdf")
     if not painted.exists():
         return (f"{len(meshes)} meshes OK (no painted URDF: plain grey 3D view; "
-                "uv run python scripts/paint_fr5_urdf.py)"), {"meshes": len(meshes)}
+                "uv run python spectra/scripts/paint_fr5_urdf.py)"), {"meshes": len(meshes)}
     pm = re.findall(r'filename="package://([^"]+)"', painted.read_text(encoding="utf-8"))
     missing = [m for m in pm if not (acq / m).exists()]
     if missing:
         raise AssertionError(f"painted URDF: {len(missing)} meshes missing, e.g. {missing[0]} "
-                             "(uv run python scripts/paint_fr5_urdf.py)")
+                             "(uv run python spectra/scripts/paint_fr5_urdf.py)")
     return f"{len(meshes)} meshes OK, painted view {len(pm)} meshes", \
         {"meshes": len(meshes), "painted_meshes": len(pm)}
 
@@ -327,7 +342,7 @@ def t_mufasa(ctx):
     """Only when mufasa.enabled: the key file exists here and port 22 answers (VPN / LAN)."""
     mu = ctx.raw.get("mufasa") or {}
     if not mu.get("enabled"):
-        raise Skip("mufasa.enabled is false: vision runs on this PC")
+        raise Skip("mufasa.enabled is false (deprecated, replaced by simba)")
     key = mu.get("ssh_key_path")
     problems = []
     if key and not Path(os.path.expanduser(str(key))).exists():
@@ -377,11 +392,12 @@ def t_rerun_viewer(ctx):
     if not hub.spawn_detached(wait_s=10):
         raise AssertionError(f"viewer did not start on port {hub.PORT}")
     t_up = time.time() - t0
-    rec = rr.RecordingStream(hub.APP_SELFTEST, recording_id="selftest")
-    rec.send_recording_name("Self-test · Rerun (safe to close)")
+    rec = rr.RecordingStream(hub.APP_SELFTEST, recording_id=VIZ.rid or "selftest")
+    if not VIZ.on:
+        rec.send_recording_name("Self-test · Rerun (safe to close)")
     t0 = time.time()
     rec.connect_grpc(hub.proxy_url())
-    rec.log("selftest", rr.TextLog("selftest: viewer reachable"))
+    rec.log("log", rr.TextLog("rerun-viewer: viewer reachable"))
     rec.flush()
     t_con = (time.time() - t0) * 1000
     rec.disconnect()
@@ -389,27 +405,19 @@ def t_rerun_viewer(ctx):
             f"{t_con:.0f} ms"), {"start_s": round(t_up, 2), "connect_ms": round(t_con, 1)}
 
 
-@test("rerun-throughput", "offline", "Rerun throughput (live-image path)", needs=("viewer",))
+@test("rerun-throughput", "offline", "Rerun live-image encode rate")
 def t_rerun_throughput(ctx):
-    """Encodes and sends 40 half-resolution JPEG frames like the live view does;
-    must sustain well above the 10 Hz live rate."""
+    """Encodes 40 half-resolution JPEG frames like the live view does (nothing is
+    sent to the viewer); must sustain well above the 10 Hz live rate."""
     import numpy as np
     from .acquisition import rerun_hub as hub
-    import rerun as rr
-    if not hub.spawn_detached(wait_s=10):
-        raise AssertionError("viewer not running")
-    rec = rr.RecordingStream(hub.APP_SELFTEST, recording_id="selftest")
-    rec.send_recording_name("Self-test · Rerun (safe to close)")
-    rec.connect_grpc(hub.proxy_url())
     rng = np.random.default_rng(0)
     img = (rng.random((768, 1024, 3)) * 255).astype(np.uint8)
     n, t0 = 40, time.time()
     for i in range(n):
         img[:, :, i % 3] = (img[:, :, i % 3] + 7) % 255
-        rec.log("selftest/image", hub.live_image(img))
-    rec.flush()
+        hub.live_image(img)
     dt = time.time() - t0
-    rec.disconnect()
     fps = n / dt
     if fps < 15:
         raise AssertionError(f"only {fps:.1f} frames/s (live view needs 10)")
@@ -428,6 +436,7 @@ def t_net_robot(ctx):
         try:
             with socket.create_connection((rip, 20003), timeout=1.0):
                 xs.append((time.time() - t0) * 1000)
+                VIZ.scalar("latency/robot_tcp", xs[-1])
         except OSError:
             lost += 1
         time.sleep(0.05)
@@ -455,6 +464,7 @@ def t_net_camera(ctx):
             try:
                 s.recvfrom(64)
                 xs.append((time.time() - t0) * 1000)
+                VIZ.scalar("latency/camera_gvcp", xs[-1])
             except socket.timeout:
                 lost += 1
     finally:
@@ -483,6 +493,7 @@ def t_rpc(ctx):
             t0 = time.time()
             rpc.robot.GetControllerIP()          # goes to the controller (GetSafetyCode does not)
             xs.append((time.time() - t0) * 1000)
+            VIZ.scalar("latency/robot_rpc", xs[-1])
         n, last, t0 = 0, None, time.time()
         while time.time() - t0 < 1.0:
             key = bytes(rpc.robot_state_pkg)
@@ -534,6 +545,7 @@ def t_cam_stream(ctx):
                 last = key
                 if age is not None:
                     ages.append(age * 1000)
+                VIZ.frame(img, None if age is None else age * 1000)
             time.sleep(0.002)
         if idx0 is not None:
             n = getattr(cam, "_idx") - idx0     # exact, even if polling missed some
@@ -543,6 +555,8 @@ def t_cam_stream(ctx):
     finally:
         cam.stop()
     fps = n / 3.0
+    if img is not None:
+        VIZ.image(img, f"cam-stream last frame: {fps:.1f} fps, brightness {mean:.0f}/255")
     m = {"fps": round(fps, 1), "incomplete": bad, "brightness": None if mean is None else round(mean, 1)}
     if ages:
         m["age_ms_median"] = round(statistics.median(ages), 1)
@@ -577,8 +591,10 @@ def t_cam_aruco(ctx):
     det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dname)),
                                   cv2.aruco.DetectorParameters())
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-    _, ids, _ = det.detectMarkers(gray)
+    corners, ids, _ = det.detectMarkers(gray)
     n = 0 if ids is None else len(ids)
+    VIZ.image(img, f"cam-aruco: {n} {dname} markers")
+    VIZ.aruco(corners, ids)
     if n == 0:
         raise AssertionError(f"no {dname} marker in view")
     return f"{n} markers: {sorted(int(i) for i in ids.ravel())[:12]}", {"markers": n}
@@ -599,6 +615,7 @@ def t_cam_snapshot(ctx):
     out.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out), img)
     lap = float(cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    VIZ.image(img, f"cam-snapshot: sharpness {lap:.0f} (Laplacian variance), {out.name}")
     return f"saved {out.relative_to(REPO)} (sharpness {lap:.0f})", \
            {"path": str(out), "sharpness": round(lap, 1)}
 
@@ -614,6 +631,7 @@ def t_robot_status(ctx):
         st = hw._status(rpc)
     finally:
         rpc.CloseRPC()
+    VIZ.robot(st["joints"])
     m = {k: st[k] for k in ("enabled", "mode", "state", "estop", "collision", "error", "speed")}
     alarms = [a for a, on in (("E-STOP", st["estop"]), ("COLLISION", st["collision"]),
                               (f"error {st['error']}", any(st["error"]))) if on]
@@ -643,6 +661,10 @@ def t_robot_fk(ctx):
         rpc.CloseRPC()
     m = col.FR5CollisionModel(verbose=False)
     W = m.fk(np.deg2rad(q))["wrist3_link"]
+    VIZ.robot(q)
+    VIZ.points("fk", [p[:3], W[:3, 3] * 1000],
+               colors=[[60, 230, 90], [255, 140, 40]],
+               labels=["controller flange", "URDF wrist3 (−99.6 mm)"])
     # position only: the Euler convention is detected by the acquisition at start-up
     d_raw = float(np.linalg.norm(W[:3, 3] * 1000 - np.asarray(p[:3], float)))
     off = 99.6                                   # wrist3 -> flange along its axis (see notes)
@@ -668,15 +690,21 @@ def t_robot_ik(ctx):
     try:
         cj = hw.CartesianJog(rpc, ctx.acq)
         q_start = cj.joints()
-        res, worst = [], 0.0
+        VIZ.robot(q_start)
+        res, worst, targets, labels = [], 0.0, [], []
         for ax in hw.AXES:
             step = 5.0 if ax in ("x", "y", "z") else 2.0
             for sg in "+-":
                 r = cj.step("plan", "camera", ax, sg, step, 5)
                 res.append((f"{ax}{sg}", r["ok"], r["msg"]))
+                if r["ok"] and ax in ("x", "y", "z"):
+                    targets.append(r["target"][:3])
+                    labels.append(f"{ax}{sg}")
                 worst = max(worst, r.get("dq", 0.0))
     finally:
         rpc.CloseRPC()
+    if targets:                                  # the ±5 mm targets around the flange
+        VIZ.points("ik", targets, colors=[[90, 150, 255]], labels=labels, radius=0.002)
     bad = [f"{a}: {m}" for a, ok, m in res if not ok]
     if bad and len(bad) == len(res) and all("height" in m for _, _, m in res):
         z = re.search(r"z=([\d.]+) mm \(< ([\d.]+) mm\)", res[0][2])
@@ -918,6 +946,31 @@ def t_viz_live(ctx):
     return msg, m
 
 
+@test("simba", "offline", "simba: GPU workstation reachable (LAN / mDNS / tailscale)",
+      needs=("network",))
+def t_simba(ctx):
+    """The route the jobs will use (spectra/simba.py) and the SSH login."""
+    sb = ctx.raw.get("simba") or {}
+    if not sb:
+        raise Skip("no simba: section in the config")
+    from . import simba
+    t0 = time.time()
+    r = simba.probe(sb)
+    if not r.host:
+        if not sb.get("enabled"):
+            raise Skip(f"simba.enabled is false and simba does not answer ({r.msg})")
+        raise AssertionError(r.msg)
+    rtt = (time.time() - t0) * 1000
+    login = subprocess.run(simba.ssh_target(sb, r) + ["nvidia-smi --query-gpu=name,memory.total "
+                                                      "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20)
+    if login.returncode != 0:
+        raise AssertionError(f"{r.host} answers but ssh login fails: "
+                             f"{(login.stderr or login.stdout).strip()[:200]}")
+    return (f"{r.via} {r.host} ({rtt:.0f} ms) · {login.stdout.strip().splitlines()[-1]}",
+            {"via": r.via, "host": r.host, "rtt_ms": round(rtt, 1)})
+
+
 # ================================================================ pipelines
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -925,12 +978,17 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 def _mufasa_blocker(ctx, stage: str) -> str:
     """Why a dry run of a Mufasa stage cannot work here ('' = it can). A Mufasa
     dry run logs in over SSH to compare files, so it needs the key + the host."""
+    sb = ctx.raw.get("simba") or {}
     mu = ctx.raw.get("mufasa") or {}
-    if not mu.get("enabled"):
+    if not (mu.get("enabled") or sb.get("enabled")):
         return ""
     if stage == "full" and not {"vision", "registration", "validation"} & set(
             ctx.raw.get("stages") or []):
         return ""
+    if sb.get("enabled"):
+        from . import simba
+        r = simba.probe(sb)
+        return "" if r.host else f"runs on simba but {r.msg}"
     key = mu.get("ssh_key_path")
     if key and not Path(os.path.expanduser(str(key))).exists():
         return f"runs on Mufasa but ssh_key_path {key} is not on this PC"
@@ -948,7 +1006,7 @@ def _spectra(args, timeout=240, ctx=None):
         why = _mufasa_blocker(ctx, args[0])
         if why:
             # still check the local plan; the Mufasa part is reported as untested
-            args = [*args, "--set", "mufasa.enabled=false"]
+            args = [*args, "--set", "mufasa.enabled=false", "--set", "simba.enabled=false"]
             note = f" (local plan only: {why})"
     t0 = time.time()
     r = subprocess.run([sys.executable, "-m", "spectra", *args], cwd=str(REPO),
@@ -962,6 +1020,9 @@ def _spectra(args, timeout=240, ctx=None):
         missing = [l.split("MISSING", 1)[1].strip(" —-") for l in lines if "MISSING" in l and "│" not in l and "{" not in l]
         if missing:
             raise Skip("inputs not there yet: " + "; ".join(missing)[:300])
+        gone = [l for l in lines if "neither on this PC nor on" in l]
+        if gone:
+            raise Skip("inputs not there yet: " + gone[-1].replace("[remote] ", "")[:300])
         errs = [l for l in lines if re.match(r"^\w*(Error|Exit)\b|^\w+Error:", l)]
         raise AssertionError(f"exit {r.returncode}: {(errs[-1] if errs else tail)[:300]}")
     return f"ok in {time.time() - t0:.0f}s{note}", {"s": round(time.time() - t0, 1),
@@ -1038,7 +1099,9 @@ def run_one(t: Test, ctx: Ctx) -> dict:
 
 
 def main(ids: list[str], group: str | None = None, list_only: bool = False,
-         as_json: bool = False, allow_motion: bool = False) -> int:
+         as_json: bool = False, allow_motion: bool = False, viz: bool | None = None) -> int:
+    """viz: Rerun recording of the run (spectra/selftest_viz.py). None = only if
+    a Rerun viewer is already open, True = open one, False = never."""
     import yaml
     chosen = select(ids, group)
     if list_only:
@@ -1050,14 +1113,23 @@ def main(ids: list[str], group: str | None = None, list_only: bool = False,
     results = []
     mark = {"pass": "\033[32mPASS\033[0m", "fail": "\033[31mFAIL\033[0m",
             "skip": "\033[33mSKIP\033[0m", "error": "\033[31mERR \033[0m"}
-    for t in chosen:
+    label = (", ".join(ids) if len(ids) <= 3 else f"{len(ids)} tests") if ids else (group or "offline")
+    note = VIZ.start(chosen, label, viz)
+    if note:
+        print(note, file=sys.stderr, flush=True)
+    for i, t in enumerate(chosen, 1):
         if as_json:
             print("__TEST__" + json.dumps({"id": t.id, "status": "run"}), flush=True)
+        VIZ.begin(t, i, len(chosen))
         if "motion" in t.needs and not allow_motion:
             r = {"id": t.id, "group": t.group, "title": t.title, "status": "skip",
                  "msg": "moves the robot: run it with --yes (TUI: confirm)", "metrics": {}, "s": 0}
         else:
-            r = run_one(t, ctx)
+            try:
+                r = run_one(t, ctx)
+            finally:
+                VIZ.unwatch()                # also on Ctrl-C
+        VIZ.end(r)
         results.append(r)
         if as_json:
             print("__TEST__" + json.dumps(r, default=str), flush=True)
@@ -1071,6 +1143,7 @@ def main(ids: list[str], group: str | None = None, list_only: bool = False,
     except OSError:
         pass
     n = {s: sum(r["status"] == s for r in results) for s in ("pass", "fail", "skip", "error")}
+    VIZ.finish(n, str(out.relative_to(REPO)))
     if not as_json:
         print(f"\n{n['pass']} passed, {n['fail']} failed, {n['error']} errors, "
               f"{n['skip']} skipped  →  {out.relative_to(REPO)}")
@@ -1085,5 +1158,6 @@ if __name__ == "__main__":
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--viz", action=argparse.BooleanOptionalAction, default=None)
     a = ap.parse_args()
-    sys.exit(main(a.tests, a.group, a.list, a.json, a.yes))
+    sys.exit(main(a.tests, a.group, a.list, a.json, a.yes, a.viz))

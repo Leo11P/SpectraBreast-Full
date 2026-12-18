@@ -884,13 +884,13 @@ class ExternalMvsConfig(ColmapConfig):
 
 
 class AcmmConfig(ExternalMvsConfig):
-    """``vision.acmm``: ACMM (Xu & Tao, CVPR 2019), built by bash Setup_mvs.sh acmm."""
+    """``vision.acmm``: ACMM (Xu & Tao, CVPR 2019), built by bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh acmm."""
 
     executable: str = Field(default="third_party/ACMM/build/ACMM", description="Relative to the repo.")
 
 
 class AcmmpConfig(ExternalMvsConfig):
-    """``vision.acmmp``: ACMMP (planar priors), built by bash Setup_mvs.sh acmmp.
+    """``vision.acmmp``: ACMMP (planar priors), built by bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh acmmp.
     Its own fusion keeps a point with 1 agreeing view (+ the dynamic test)."""
 
     executable: str = Field(default="third_party/ACMMP/build/ACMMP", description="Relative to the repo.")
@@ -899,7 +899,7 @@ class AcmmpConfig(ExternalMvsConfig):
 
 class OpenMvsConfig(ExternalMvsConfig):
     """``vision.openmvs``: OpenMVS InterfaceCOLMAP + DensifyPointCloud (conda-forge
-    build in .mamba-mvs, bash Setup_mvs.sh openmvs)."""
+    build in .mamba-mvs, bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh openmvs)."""
 
     bin_dir: str = Field(default=".mamba-mvs/bin", description="Folder of the OpenMVS programs (or its OpenMVS/).")
     resolution_level: int = Field(default=0, ge=0, description="0 = full resolution (OpenMVS default 1 = half).")

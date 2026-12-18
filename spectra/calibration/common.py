@@ -73,6 +73,11 @@ def settings(ucfg) -> dict:
     f = cal["intrinsics"]["file"]
     paths["intr_file"] = os.path.abspath(os.path.expanduser(f)) if f else None
     paths["cam2gripper"] = os.path.join(paths["cal_out"], "cam2gripper.txt")
+    paths["data_root"] = os.path.abspath(str(ucfg.data_root))   # calibration.hsi default
+    paths["probe_in"] = os.path.join(paths["data_root"], "probe_calibration", "input")
+    paths["probe_out"] = os.path.join(paths["data_root"], "probe_calibration", "output")
+    for d in (paths["probe_in"], paths["probe_out"]):
+        os.makedirs(d, exist_ok=True)
 
     cal["hand_eye"]["euler_order"] = euler
     cal["acquisition"].update(robot_ip=robot.get("ip", "192.168.58.2"),
@@ -83,6 +88,7 @@ def settings(ucfg) -> dict:
                          n_avg_frames=int(cam.get("n_avg_frames", 5)))
     # what cameras.open_camera needs (the GC1020C block: id, exposure, ...)
     cal["camera_cfg"] = dict(cam, frame_timeout_ms=cal["camera"]["frame_timeout_ms"])
+    cal["_end_effector"] = acq.get("end_effector")      # probe calibration: CAD axis and tip
     cal["_paths"] = paths
     return cal
 

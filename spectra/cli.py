@@ -16,9 +16,11 @@ everyday commands need no option::
 All the `--` options stay available for expert use (`--config`, `--sample`,
 `--date`, `--set`, ...).
 
-Where vision / registration run is decided by `mufasa.enabled` in the YAML:
-true → they are submitted to Mufasa (SLURM) by `spectra/acquisition/remote.py`
-and RESULTS/ is downloaded back; false → they run on this PC. The acquisition
+Where vision / registration run is decided in the YAML: `simba.enabled: true`
+→ they run on the GPU workstation simba (cell LAN), `mufasa.enabled: true`
+(deprecated) → they are submitted to Mufasa (SLURM); both through
+`spectra/acquisition/remote.py`, with RESULTS/ downloaded back. Neither → they
+run on this PC. The acquisition
 always runs on this PC.
 
 `vision` and `recon` are aliases. Vision-only YAML configs from the legacy
@@ -207,10 +209,20 @@ def _in_slurm_job() -> bool:
     return bool(os.environ.get("SLURM_JOB_ID"))
 
 
+def _target(cfg: UnifiedConfig) -> Optional[str]:
+    """"simba" / "Mufasa" when vision / registration run there, else None."""
+    if cfg.simba is not None and cfg.simba.enabled:
+        return "simba"
+    if cfg.mufasa is not None and cfg.mufasa.enabled:
+        return "Mufasa"
+    return None
+
+
 def _mufasa_on(cfg: UnifiedConfig) -> bool:
-    """True when vision / registration must be submitted to Mufasa. Inside a
-    SLURM job we already are on the cluster: always run here."""
-    if not (cfg.mufasa is not None and cfg.mufasa.enabled):
+    """True when vision / registration must be sent to simba or Mufasa (name
+    kept from the Mufasa-only days). Inside a SLURM job we already are on the
+    cluster: always run here (the job's run config has neither section)."""
+    if _target(cfg) is None:
         return False
     if _in_slurm_job():
         print("[yellow]mufasa.enabled is true but this is a SLURM job: running here.[/yellow]")
@@ -244,8 +256,12 @@ def _run_on_mufasa(
     ``validate_all``: one job running `spectra validate --all` on every case there.
     ``new_timing``: start a new timing record (False: `spectra full` did it)."""
     remote, _ = _load_script("remote")
-    print(f"[bold]{'validate --all' if validate_all else ' + '.join(stages)} → Mufasa[/bold] "
-          "(mufasa.enabled: true)")
+    try:
+        where = _target(load_unified_config(config).with_overrides(overrides)) or "Mufasa"
+    except Exception:
+        where = "remote"
+    print(f"[bold]{'validate --all' if validate_all else ' + '.join(stages)} → {where}[/bold] "
+          f"({where.lower()}.enabled: true)")
     try:
         jobid, state = remote.submit(
             str(config), stages=stages, overrides=overrides, dry_run=dry_run,
@@ -256,7 +272,7 @@ def _run_on_mufasa(
         print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from None
     if state not in ("COMPLETED", "SUBMITTED", "DRY-RUN"):
-        print(f"[red]Mufasa job {jobid} ended in state {state}: see the job log above.[/red]")
+        print(f"[red]{where} job {jobid} ended in state {state}: see the job log above.[/red]")
         raise typer.Exit(code=1)
 
 
@@ -290,14 +306,14 @@ def _require_local_processing(stages: List[str], backend: Optional[str] = None) 
         print(f"[red]mufasa.enabled is false, so {' + '.join(stages)} must run on this PC, "
               f"but it lacks {missing}.[/red]\n"
               f"Either install them:  {hint}\n"
-              "or set `mufasa.enabled: true` to run them on Mufasa.")
+              "or set `simba.enabled: true` to run them on simba.")
         raise typer.Exit(code=1)
     if "vision" in stages:
         import torch
 
         if not torch.cuda.is_available():
             print("[red]Vision needs a CUDA GPU and this PC has none.[/red] "
-                  "Set `mufasa.enabled: true` in the config to run it on Mufasa.")
+                  "Set `simba.enabled: true` in the config to run it on simba.")
             raise typer.Exit(code=1)
 
 
@@ -366,7 +382,7 @@ def vision_cmd(
     dry_run: bool = typer.Option(False, "--dry-run",
                                   help="Resolve paths and print the config without running."),
 ) -> None:
-    """Run only the vision stage: 3D reconstruction with vision.backend + ArUco (on Mufasa if mufasa.enabled)."""
+    """Run only the vision stage: 3D reconstruction with vision.backend + ArUco (on simba / Mufasa if enabled)."""
     _execute_vision(config, sample, date, set_override, dry_run)
 
 
@@ -406,7 +422,7 @@ def registration_cmd(
     dry_run: bool = typer.Option(False, "--dry-run",
                                   help="Validate paths and print the resolved config, no execution."),
 ) -> None:
-    """Run only the registration stage (on Mufasa if mufasa.enabled; mode from YAML or `--mode`)."""
+    """Run only the registration stage (on simba / Mufasa if enabled; mode from YAML or `--mode`)."""
     if mode and mode not in ("single", "roi", "batch", "sweep"):
         meant = _suggest(mode, ("single", "roi", "batch", "sweep"))
         _fail(f"--mode {mode!r} is not a registration mode (single | roi | batch | sweep).",
@@ -458,7 +474,7 @@ def full_cmd(
                                        "without it."),
 ) -> None:
     """Run the `stages:` of the YAML on one sample: acquisition (this PC) →
-    vision → registration (this PC, or Mufasa when mufasa.enabled is true)."""
+    vision → registration (this PC, or simba / Mufasa when enabled)."""
     ovr = _cli_overrides(sample, date, set_override)
     cfg = load_unified_config(config).with_overrides(ovr)
     acquire = "acquisition" in cfg.stages
@@ -472,7 +488,8 @@ def full_cmd(
         raise typer.BadParameter("stages contains 'acquisition' but the config has no "
                                  "`acquisition:` section.")
 
-    where = "Mufasa (SLURM)" if on_mufasa else "this PC"
+    where = {"simba": "simba (GPU workstation)", "Mufasa": "Mufasa (SLURM)"}.get(
+        _target(cfg) or "", "this PC") if on_mufasa else "this PC"
     print(f"[bold]spectra full[/bold] — sample {cfg.sample_name!r}")
     if acquire:
         print(f"  acquisition  : this PC (robot + {_camera_sdk(cfg.acquisition)[0]})")
@@ -500,7 +517,7 @@ def full_cmd(
             except SystemExit as exc:
                 print(f"[red]{escape(str(exc))}[/red]")
                 raise typer.Exit(code=1) from None
-            print(f"\\[dry-run] then {' + '.join(compute)} on Mufasa with the photos of the "
+            print(f"\\[dry-run] then {' + '.join(compute)} on {_target(cfg)} with the photos of the "
                   "acquisition. To see the planned poses: spectra full --preview")
         elif compute and on_mufasa:
             _run_on_mufasa(config, ovr, compute, dry_run=True, force_cpu=force_cpu)
@@ -529,7 +546,7 @@ def full_cmd(
         except SystemExit as exc:
             print(f"[red]{escape(str(exc))}[/red]")
             raise typer.Exit(code=1) from None
-        timing.add(tdir / timing.LOCAL, "check Mufasa (before the robot moves)", t_full0,
+        timing.add(tdir / timing.LOCAL, f"check {_target(cfg)} (before the robot moves)", t_full0,
                    _time.time(), where="this PC")
     elif compute:
         _require_local_processing(compute, cfg.vision.backend)
@@ -792,8 +809,8 @@ def _calibrate_words(what: Optional[str], step: Optional[str],
     else:
         bad_modality(what, step)
     if step is not None:
-        if mod == "intrinsics":
-            _fail("`intrinsics` has no steps.", f"{cmd} intrinsics")
+        if not STEPS[mod]:
+            _fail(f"`{mod}` has no steps.", f"{cmd} {mod}")
         if step not in STEPS[mod]:
             meant = _suggest(step, STEPS[mod])
             _fail(f"`{step}` is not a step of {mod} ({' | '.join(STEPS[mod])}).",
@@ -802,15 +819,17 @@ def _calibrate_words(what: Optional[str], step: Optional[str],
 
 
 @app.command("calibrate", rich_help_panel=_MAIN,
-             short_help="Camera calibration: calibration | validation | intrinsics, then STEP.")
+             short_help="Calibration: calibration | validation | intrinsics | hsi | probe, then STEP.")
 def calibrate_cmd(
     what: Optional[str] = typer.Argument(
         None, metavar="[MODALITY]", show_default=False,
-        help="calibration | validation | intrinsics. Omitted: the whole procedure."),
+        help="calibration | validation | intrinsics | hsi (hyperspectral camera "
+             "intrinsics from DATA/HSI_calibration) | probe (probe tip by pivoting in a "
+             "conical seat, DATA/probe_calibration). Omitted: the whole robot camera procedure."),
     step: Optional[str] = typer.Argument(
         None, metavar="[STEP]", show_default=False,
-        help="calibration: acquire | calibrate | full; validation: acquire | validate | full "
-             "(default full); intrinsics: none."),
+        help="calibration, probe: acquire | calibrate | full; validation: acquire | validate | full "
+             "(default full); intrinsics, hsi: none."),
     modality: Optional[str] = typer.Option(
         None, "--modality", "-m",
         help="Same as MODALITY (then the first word is the STEP)."),
@@ -822,7 +841,10 @@ def calibrate_cmd(
     acquisition → intrinsics → hand-eye → validation acquisition → validation,
     for the camera of acquisition.camera.type. Data in DATA/camera_calibration/
     (RealSense) or DATA/camera_calibration_<type>/ (other cameras).
-    Examples: `spectra calibrate calibration acquire`, `spectra calibrate validation`."""
+    `spectra calibrate probe`: probe tip (TCP) from flange poses pivoting the flat
+    face in a conical seat, result in DATA/probe_calibration/output/tcp.json.
+    Examples: `spectra calibrate calibration acquire`, `spectra calibrate validation`,
+    `spectra calibrate probe calibrate`."""
     from . import calibration
     from .calibration import common
 
@@ -834,9 +856,16 @@ def calibrate_cmd(
     cfg = load_unified_config(config)
     if cfg.calibration is None:
         _fail(f"{config} has no `calibration:` section.")
+    if any(m == "probe" for m, _ in steps):     # probe axis from the CAD mesh
+        need = _missing(("trimesh",))
+        if need:
+            print(f"[red]The probe calibration needs {need}.[/red] Install "
+                  "`uv sync --extra acquisition`.")
+            raise typer.Exit(code=1)
     if any(s == "acquire" for _, s in steps):
         sdk = Path(__file__).resolve().parent / "acquisition" / "fairino" / "Robot.py"
-        need = _missing((_camera_sdk(cfg.acquisition)[1],))
+        camera = any(m != "probe" for m, s in steps if s == "acquire")
+        need = _missing((_camera_sdk(cfg.acquisition)[1],)) if camera else []
         need += [] if sdk.is_file() else [str(sdk)]
         if need:
             print(f"[red]The calibration acquisition needs {need}.[/red] Install "
@@ -1011,10 +1040,13 @@ def selftest_cmd(
     list_tests: bool = typer.Option(False, "--list", help="List the tests and exit."),
     as_json: bool = typer.Option(False, "--json", help="__TEST__ lines for the TUI."),
     yes: bool = typer.Option(False, "--yes", help="Allow the tests that MOVE the robot."),
+    viz: Optional[bool] = typer.Option(None, "--viz/--no-viz",
+                                       help="Rerun recording of the run (default: only if a "
+                                            "Rerun viewer is already open)."),
 ) -> None:
     from . import selftest
     raise typer.Exit(code=selftest.main(tests or [], group=group, list_only=list_tests,
-                                        as_json=as_json, allow_motion=yes))
+                                        as_json=as_json, allow_motion=yes, viz=viz))
 
 
 @app.command("tui", rich_help_panel=_MAIN, help="Terminal UI: hardware status + pipeline.")
@@ -1055,7 +1087,7 @@ def _menu() -> Optional[List[str]]:
     from .orchestrator import run_model
 
     stages = " → ".join(cfg.stages) if cfg.stages else "(stages: is empty)"
-    where = "Mufasa" if (cfg.mufasa is not None and cfg.mufasa.enabled) else "this PC"
+    where = _target(cfg) or "this PC"
     print(f"\n[bold]SpectraBreast[/bold] — settings: {escape(str(path))}")
     print(f"  sample        : [bold]{escape(cfg.sample_name)}[/bold]  (sample_name)")
     print(f"  model         : {escape(run_model(cfg))}  (vision.backend)")

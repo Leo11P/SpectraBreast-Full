@@ -48,7 +48,7 @@ STAGE_SCALES = (0.125, 0.25, 0.5, 1.0)
 
 def _add_repo(repo: Path) -> None:
     if not (repo / "models").is_dir():
-        raise RuntimeError(f"{repo}: repo not found (bash Setup_mvs.sh learned)")
+        raise RuntimeError(f"{repo}: repo not found (bash spectra/scripts/2RunOnMufasa/Setup_mvs.sh learned)")
     if str(repo) not in sys.path:
         sys.path.insert(0, str(repo))
 
@@ -176,7 +176,7 @@ def _mvsformerpp_model(lcfg, device):
     if cfg_json.is_file():                         # what the authors' ConfigParser reads (resume.parent)
         import json
 
-        cfg = json.loads(cfg_json.read_text())
+        cfg = json.loads(cfg_json.read_text(encoding="utf-8"))
     else:
         cfg = ckpt["config"]
         cfg = cfg.__dict__.get("_config", cfg) if not isinstance(cfg, dict) else cfg

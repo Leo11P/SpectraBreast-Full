@@ -419,7 +419,16 @@ def validate_vision(cfg, vision_dir: Path, out_dir: Path) -> Dict[str, Any]:
         print(f"[validation] fiducials (bersagli): {fs.get('n_found', 0)}/{len(holes)} found"
               + (f"; {primary}: error RMSE {fs['norm_rmse_mm']:.3f} mm (along the normal "
                  f"{fs['normal_rmse_mm']:.3f}, in plane {fs['in_plane_rmse_mm']:.3f}), max "
-                 f"{fs['norm_max_mm']:.3f} mm" if fs.get("n_found") else ""))
+                 f"{fs['norm_max_mm']:.3f} mm; |x| {fs['abs_x_mean_mm']:.3f}+-{fs['abs_x_std_mm']:.3f}, "
+                 f"|y| {fs['abs_y_mean_mm']:.3f}+-{fs['abs_y_std_mm']:.3f}, "
+                 f"|z| {fs['abs_z_mean_mm']:.3f}+-{fs['abs_z_std_mm']:.3f} mm" if fs.get("n_found") else ""))
+        dd = result["fiducials"].get("distances") or {}
+        if dd.get("n_pairs"):
+            print(f"[validation] distances between bersagli ({dd['n_pairs']} pairs, no alignment): "
+                  f"delta mean {dd['delta_mean_mm']:.3f} mm, max {dd['delta_max_mm']:.3f} mm; "
+                  f"scale kappa - 1 = {dd['scale_error_pct']:+.2f}%"
+                  + (f" (leave-one-out std {dd['scale_error_loo_std_pct']:.2f}%)"
+                     if "scale_error_loo_std_pct" in dd else ""))
     for w in warnings:
         print(f"[validation] warning: {w}")
     print(f"[validation] outputs in {out_dir} ({result['elapsed_s']} s)")
@@ -458,15 +467,21 @@ def _fiducials(holes: Holes, T: np.ndarray, alignment: str, fids=None, errs=None
               "diameter_mm": round(float(holes.diameter[i]), 4),
               "depth_mm": round(float(holes.depth[i]), 4)}
              for i in range(len(holes))]
+    dist = None
     if fids:
         for it, js in zip(items, F.to_json(fids)):
             it.update({k: v for k, v in js.items() if k != "id"})
             it["error"] = {name: e[it["id"] - 1] for name, e in (errs or {}).items()}
+        found = [i for i, fd in enumerate(fids) if fd.measured is not None]
+        dist = F.distances(np.array([fids[i].measured for i in found]).reshape(-1, 3),
+                           holes.mouth[found], [i + 1 for i in found])
     return {
         "what": "blind round holes of the phantom STL; point = centre of the hole mouth "
                 "(on the surface), axis = out of the hole",
         "n": len(holes), "output_frame_alignment": alignment, "measured": bool(fids),
-        "search_radius_mm": search_mm, "note": note, "items": items,
+        "search_radius_mm": search_mm, "note": note,
+        "distances": dist,                  # between bersagli: no alignment involved
+        "items": items,
     }
 
 

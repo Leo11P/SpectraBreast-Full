@@ -8,7 +8,7 @@ the same calibration and the same settings. Day-to-day operation is in
 | | Windows 10/11 | Ubuntu 22.04 / 24.04 | macOS (Apple Silicon) |
 |---|---|---|---|
 | Camera driver | Vimba X + `vmbpy` | Vimba X + `vmbpy` | Aravis (Homebrew) |
-| Network setup | `scripts\net_up.ps1` (admin) | `sudo scripts/net_up.sh` | `sudo scripts/net_up.sh` |
+| Network setup | `spectra\scripts\net_up.ps1` (admin) | `sudo spectra/scripts/net_up.sh` | `sudo spectra/scripts/net_up.sh` |
 | Terminal for the TUI | **Windows Terminal** | any (GNOME Terminal…) | any; needs *Local Network* permission |
 
 > **One laptop drives the cell at a time.** The robot controller sends its
@@ -38,7 +38,7 @@ Per laptop (not in git):
 - the Python environment (`.venv`), made by `uv sync` (§3);
 - the FR5 URDF + meshes, downloaded by a script (§5);
 - the camera driver (§4) and the network setup (§6);
-- `scripts/net.local.env`: this laptop's addresses on the cell network (§6.1);
+- `spectra/scripts/net.local.env`: this laptop's addresses on the cell network (§6.1);
 - the Mufasa SSH key `~/.ssh/id_spectra_mufasa` (§7);
 - acquired images and results (`DATA/input_vision/…`, `RESULTS/`). Copy them
   if the other laptop needs them.
@@ -64,7 +64,7 @@ git checkout -b tui alberto/tui
 ```
 
 Every command below runs **from this folder** (the repo root). On Windows, use
-PowerShell in Windows Terminal. Paths are written `scripts/...`; PowerShell
+PowerShell in Windows Terminal. Paths are written `spectra/scripts/...`; PowerShell
 accepts them too.
 
 ---
@@ -165,7 +165,7 @@ Used by the collision checks and the 3D robot in Rerun. One command, the same on
 every OS:
 
 ```bash
-uv run python scripts/get_fairino_urdf.py
+uv run python spectra/scripts/get_fairino_urdf.py
 ```
 
 It downloads the FR5 v6 URDF and meshes from Fairino's official repository at a
@@ -193,7 +193,7 @@ button runs the same script with the system's administrator prompt
 ### 6.1 Second laptop: use other addresses
 
 Two laptops plugged in **at the same time** must not share an address. On the
-second laptop, create `scripts/net.local.env` (not committed):
+second laptop, create `spectra/scripts/net.local.env` (not committed):
 
 ```
 CAMERA_ALIAS=192.168.1.51
@@ -209,9 +209,9 @@ Plug the adapter into the switch, then in **PowerShell as administrator**
 (right click → *Run as administrator*), from the repo folder:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\net_up.ps1
+powershell -ExecutionPolicy Bypass -File spectra\scripts\net_up.ps1
 # more than one wired adapter? name it:
-powershell -ExecutionPolicy Bypass -File scripts\net_up.ps1 -Interface "Ethernet 2"
+powershell -ExecutionPolicy Bypass -File spectra\scripts\net_up.ps1 -Interface "Ethernet 2"
 ```
 
 It turns DHCP off **on that adapter only** and adds the two addresses. It also adds a
@@ -220,7 +220,7 @@ subnets only: the robot state arrives over UDP, the camera stream over GigE
 Vision. The settings stay until you undo them:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\net_down.ps1    # DHCP back on, rule removed
+powershell -ExecutionPolicy Bypass -File spectra\scripts\net_down.ps1    # DHCP back on, rule removed
 ```
 
 If Windows Firewall still asks about `python.exe` on the first run, allow it.
@@ -228,7 +228,7 @@ If Windows Firewall still asks about `python.exe` on the first run, allow it.
 ### 6.3 Ubuntu
 
 ```bash
-sudo scripts/net_up.sh               # or: sudo scripts/net_up.sh enx00e04c680001
+sudo spectra/scripts/net_up.sh               # or: sudo spectra/scripts/net_up.sh enx00e04c680001
 ```
 
 With NetworkManager (Ubuntu desktop) it creates and activates a connection
@@ -238,7 +238,7 @@ Without NetworkManager it adds the addresses with `ip addr` (gone on unplug).
 It also raises `net.core.rmem_max` for the camera stream. Undo:
 
 ```bash
-sudo scripts/net_down.sh
+sudo spectra/scripts/net_down.sh
 ```
 
 `ufw` is off on a stock Ubuntu. If you enabled it:
@@ -247,8 +247,8 @@ sudo scripts/net_down.sh
 ### 6.4 macOS
 
 ```bash
-sudo scripts/net_up.sh       # adds ROBOT_ALIAS; the camera subnet comes from a saved network service
-sudo scripts/net_down.sh
+sudo spectra/scripts/net_up.sh       # adds ROBOT_ALIAS; the camera subnet comes from a saved network service
+sudo spectra/scripts/net_down.sh
 ```
 
 If the adapter has no `192.168.1.x` address, create a network service for it in
@@ -336,8 +336,8 @@ test values). The TUI's Setup tab saves a backup of each change in
 
 | Symptom | Windows | Ubuntu | macOS |
 |---|---|---|---|
-| ROBOT / CAMERA pill red "no address on its subnet" | re-run `net_up.ps1` as admin (adapter re-plugged?) | `sudo scripts/net_up.sh` | `sudo scripts/net_up.sh` |
-| "Cannot pick the switch adapter" | pass `-Interface "<name>"` (names: `Get-NetAdapter`) | pass the name (`ip link`) | pass it: `sudo scripts/net_up.sh en7` |
+| ROBOT / CAMERA pill red "no address on its subnet" | re-run `net_up.ps1` as admin (adapter re-plugged?) | `sudo spectra/scripts/net_up.sh` | `sudo spectra/scripts/net_up.sh` |
+| "Cannot pick the switch adapter" | pass `-Interface "<name>"` (names: `Get-NetAdapter`) | pass the name (`ip link`) | pass it: `sudo spectra/scripts/net_up.sh en7` |
 | robot answers ping but the pill stays amber | another laptop / program holds the robot: quit it | same | same |
 | camera "no camera found" | Vimba X installed? new terminal? Vimba X Viewer closed? | `Install_GenTL_Path.sh` + re-login? | Local Network permission |
 | camera incomplete frames | `packet_size: 1500` | `packet_size: 1500` | automatic |

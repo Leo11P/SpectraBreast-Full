@@ -225,7 +225,7 @@ def errors(fids: List[Fiducial], holes: Holes, T: np.ndarray) -> tuple[List[Opti
     the outward normal (signed, + = outside the STL, as accuracy) and in the
     surface plane. Returns (per bersaglio, stats over the bersagli found)."""
     per: List[Optional[dict]] = []
-    nrm, nor, inp = [], [], []
+    nrm, nor, inp, vec = [], [], [], []
     P, N = G.apply(T, holes.mouth), G.rotate(T, holes.axis)
     for i, fd in enumerate(fids):
         if fd.measured is None:
@@ -239,15 +239,68 @@ def errors(fids: List[Fiducial], holes: Holes, T: np.ndarray) -> tuple[List[Opti
         nrm.append(np.linalg.norm(e))
         nor.append(a)
         inp.append(b)
+        vec.append(e)
     if not nrm:
         return per, {"n_found": 0, "n": len(fids)}
     nrm, nor, inp = np.array(nrm), np.array(nor), np.array(inp)
+    ab = np.abs(np.array(vec))                  # |e_x|, |e_y|, |e_z| (output frame)
     stats = {"n_found": int(len(nrm)), "n": len(fids),
              "norm_rmse_mm": float(np.sqrt(np.mean(nrm ** 2))), "norm_median_mm": float(np.median(nrm)),
              "norm_max_mm": float(nrm.max()),
              "normal_rmse_mm": float(np.sqrt(np.mean(nor ** 2))), "normal_mean_signed_mm": float(nor.mean()),
-             "in_plane_rmse_mm": float(np.sqrt(np.mean(inp ** 2)))}
+             "in_plane_rmse_mm": float(np.sqrt(np.mean(inp ** 2))),
+             # e_i = measured - T q_CAD: the norm and its components (output frame)
+             "norm_mean_mm": float(nrm.mean()), "norm_std_mm": float(nrm.std()),
+             **{f"abs_{c}_{s}_mm": float(f(ab[:, j]))
+                for j, c in enumerate("xyz") for s, f in (("mean", np.mean), ("std", np.std))}}
     return per, stats
+
+
+def distances(measured: np.ndarray, cad: np.ndarray, ids: Optional[Sequence[int]] = None) -> dict:
+    """Inter-fiducial distances, independent of any alignment: for every pair
+    of bersagli found, the measured distance d^_ij = |p_i - p_j| (output
+    frame) against the CAD one d_ij = |q_i - q_j|.
+
+    delta_ij = |d^_ij - d_ij|; scale kappa = sum(d^ d) / sum(d^2) (least
+    squares of d^ = kappa d), scale error = kappa - 1; its variability
+    leave-one-fiducial-out (kappa without the pairs of each bersaglio)."""
+    P, Q = np.asarray(measured, float), np.asarray(cad, float)
+    n = len(P)
+    ids = list(range(1, n + 1)) if ids is None else [int(i) for i in ids]
+    if n < 2:
+        return {"n_fiducials": n, "n_pairs": 0, "note": "fewer than 2 bersagli found"}
+    ii, jj = np.triu_indices(n, 1)
+    dh = np.linalg.norm(P[ii] - P[jj], axis=1)
+    d = np.linalg.norm(Q[ii] - Q[jj], axis=1)
+    delta = np.abs(dh - d)
+
+    def kappa(sel):
+        return float((dh[sel] * d[sel]).sum() / (d[sel] ** 2).sum())
+
+    k = kappa(np.ones(len(d), bool))
+    loo = {}
+    if n >= 3:
+        for m in range(n):
+            loo[str(ids[m])] = kappa((ii != m) & (jj != m))
+    kl = np.array(list(loo.values()))
+    out = {
+        "what": "pairs of bersagli found: measured distance (measured_output_frame_mm) vs "
+                "CAD distance (cad_mm); independent of the alignment",
+        "n_fiducials": n, "n_pairs": int(len(d)),
+        "delta_mean_mm": float(delta.mean()), "delta_std_mm": float(delta.std()),
+        "delta_max_mm": float(delta.max()),
+        "kappa": k, "scale_error_pct": 100.0 * (k - 1.0),
+        "kappa_loo": loo,
+        "pairs": [{"i": ids[a], "j": ids[b], "measured_mm": float(x), "cad_mm": float(y),
+                   "delta_mm": float(z)} for a, b, x, y, z in zip(ii, jj, dh, d, delta)],
+    }
+    if kl.size:
+        out.update(kappa_loo_mean=float(kl.mean()), kappa_loo_std=float(kl.std()),
+                   kappa_loo_min=float(kl.min()), kappa_loo_max=float(kl.max()),
+                   scale_error_loo_std_pct=float(100.0 * kl.std()),
+                   scale_error_loo_range_pct=[float(100.0 * (kl.min() - 1.0)),
+                                              float(100.0 * (kl.max() - 1.0))])
+    return out
 
 
 def _cell_xy(p, crop: dict, k: float) -> tuple:

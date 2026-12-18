@@ -65,6 +65,21 @@ from .pipeline import (
     _px_per_mm_from_data,
 )
 from .roi_align import compute_roi_to_png_homography, load_liveview_png
+from .pnp import run_pnp
+
+
+def _attach_pnp(result, aruco_3d, pnp_cfg, output_dir, sample_name, **export):
+    """PnP registration ALONGSIDE the homography: result['pnp'] (never raises
+    for missing intrinsics / markers, see pnp.run_pnp)."""
+    try:
+        result['pnp'] = run_pnp(result, aruco_3d, pnp_cfg, output_dir, sample_name,
+                                **export)
+    except Exception as exc:           # the homography result stays valid
+        import traceback
+        traceback.print_exc()
+        print(f"[PnP] FAILED: {exc} (homography outputs are unaffected)")
+        result['pnp'] = {'skipped': f'error: {exc}'}
+    return result
 
 
 # =============================================================================
@@ -126,6 +141,8 @@ def run_full_pipeline_roi(
     sample_name              = 'sample',
     precomputed_render       = None,
     precomputed_render_reg   = None,
+    pnp_cfg                  = None,   # dict registration.pnp (None = PnP non calcolato)
+    lookup_method            = 'bilinear',  # registration.lookup: bilinear | bicubic
 ):
     """
     Pipeline completa con supporto modalita' ROI.
@@ -191,10 +208,18 @@ def run_full_pipeline_roi(
             sample_name              = sample_name,
             precomputed_render       = precomputed_render,
             precomputed_render_reg   = precomputed_render_reg,
+            lookup_method            = lookup_method,
         )
         result['T_roi_to_png']   = None
         result['roi_align_info'] = None
         result['is_roi_mode']    = False
+        if pnp_cfg is not None:
+            aruco_3d, _ = load_aruco_3d_json(aruco_json_path, scale_m_to_mm=True)
+            _attach_pnp(result, aruco_3d, pnp_cfg, output_dir, sample_name,
+                        border_px=border_px, reflectance_norm=reflectance_norm,
+                        pc_chunk_size=pc_chunk_size, export_ply_file=export_ply_file,
+                        export_npy_file=export_npy_file, save_pointcloud=save_pointcloud,
+                        save_images=save_images)
         return result
 
     # ── Caso 2: modalita' ROI ────────────────────────────────────────────────
@@ -409,16 +434,11 @@ def run_full_pipeline_roi(
     else:
         err3d_dict_pc = err3d_dict
 
-    best_method = 'bilinear'
-    if err3d_dict is not None:
-        eb = err3d_dict['bilinear']; ec = err3d_dict['bicubic']
-        eb_v = eb[~np.isnan(eb)] if eb.size else np.array([])
-        ec_v = ec[~np.isnan(ec)] if ec.size else np.array([])
-        m_bil = float(eb_v.mean()) if eb_v.size else float('inf')
-        m_bic = float(ec_v.mean()) if ec_v.size else float('inf')
-        best_method = 'bicubic' if m_bic < m_bil else 'bilinear'
-        print(f"\n[Method] Best 3D lookup: {best_method.upper()}  "
-              f"(bilinear={m_bil:.4f} mm, bicubic={m_bic:.4f} mm)")
+    # Lookup 3D: il metodo del config (registration.lookup), non quello con
+    # l'errore minore sui marker (la scelta non dipende piu' dai dati di test).
+    # Entrambi gli errori restano nel report Excel come informazione.
+    best_method = lookup_method if lookup_method in ('bilinear', 'bicubic') else 'bilinear'
+    print(f"\n[Method] 3D lookup: {best_method.upper()} (registration.lookup)")
 
     err3d_mm = err3d_dict[best_method] if err3d_dict is not None else None
     coords_3d_h = (coords_3d_h_bic if best_method == 'bicubic'
@@ -552,7 +572,7 @@ def run_full_pipeline_roi(
                          ('bicubic',  err3d_dict['bicubic'])):
             v = arr[~np.isnan(arr)]
             if v.size:
-                best_lbl = ' <-- best' if tag == best_method else ''
+                best_lbl = ' <-- used' if tag == best_method else ''
                 print(f"  3D REG {tag:<8s} mean: {v.mean():.4f} mm  "
                       f"median: {np.median(v):.4f} mm{best_lbl}")
     if dual and err3d_dict_pc is not None:
@@ -566,7 +586,7 @@ def run_full_pipeline_roi(
     print(f"  Point cloud        : {n_valid:,} points  x {n_bands} bands")
     print(f"  Output dir         : {output_dir}")
 
-    return {
+    result = {
         # Omografie
         'H': H, 'H_inv': H_inv,
         'H_pc': H_pc, 'H_pc_inv': H_pc_inv,
@@ -584,7 +604,8 @@ def run_full_pipeline_roi(
         'err3d_mm': err3d_mm,
         'err3d_dict': err3d_dict,
         'err3d_dict_pc': err3d_dict_pc if dual else None,
-        'best_method': best_method,
+        'best_method': best_method,          # = lookup_method (nome storico)
+        'lookup_method': best_method,
         'pts_render_h': pts_render_h,
         'coords_3d_h': coords_3d_h,
         'coords_3d_h_bilinear': coords_3d_h_bil,
@@ -594,6 +615,7 @@ def run_full_pipeline_roi(
         'xyz_map_reg': xyz_map_reg, 'origin_xy_reg': origin_xy_reg,
         'render_rgb': render_rgb_pc, 'depth_map': depth_map_pc,
         'xyz_map': xyz_map_pc, 'origin_xy': origin_xy_pc,
+        'res_reg': res_reg_actual, 'res_pc': res_pc_actual,
         # HSI
         'cube': cube, 'hsi_2d': roi_2d, 'png_2d': png_2d,
         'wavelengths': wavelengths,
@@ -602,3 +624,10 @@ def run_full_pipeline_roi(
         'valid_mask': valid_mask, 'n_valid': n_valid,
         'bands': cube.shape[2],
     }
+    if pnp_cfg is not None:
+        _attach_pnp(result, aruco_3d, pnp_cfg, output_dir, sample_name,
+                    border_px=border_px, reflectance_norm=reflectance_norm,
+                    pc_chunk_size=pc_chunk_size, export_ply_file=export_ply_file,
+                    export_npy_file=export_npy_file, save_pointcloud=save_pointcloud,
+                    save_images=save_images)
+    return result

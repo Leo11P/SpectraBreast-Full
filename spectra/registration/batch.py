@@ -45,6 +45,7 @@ import numpy as np
 from ..config import RegistrationConfig
 from .pipeline import load_mesh
 from .pipeline_roi import run_full_pipeline_roi
+from .pnp import pnp_settings, summary_columns
 
 
 # =============================================================================
@@ -269,6 +270,8 @@ def _run_single_sample(
         sample_name              = sample_name,
         precomputed_render       = precomputed_render,
         precomputed_render_reg   = precomputed_render_reg,
+        pnp_cfg                  = pnp_settings(cfg),
+        lookup_method            = cfg.lookup,
     )
     elapsed_pipeline = time.time() - t_pipe
     elapsed_total = time.time() - t_total
@@ -338,6 +341,7 @@ def _run_single_sample(
         "roi_inliers":               roi_info["n_inliers"]            if roi_info else 0,
         "roi_matches":               roi_info["n_good_matches"]       if roi_info else 0,
         "roi_reproj_px":             roi_info["reproj_error_mean_px"] if roi_info else float("nan"),
+        **summary_columns(result),
         "elapsed_render_s":          round(elapsed_render,   2),
         "elapsed_pipeline_s":        round(elapsed_pipeline, 2),
         "elapsed_total_s":           round(elapsed_total,    2),
@@ -425,6 +429,10 @@ def _write_batch_summary_xlsx(rows: list[dict], output_path: str) -> None:
         ("roi_inliers",               "ROI inliers",                  roi_fill),
         ("roi_matches",               "ROI matches",                  roi_fill),
         ("roi_reproj_px",             "ROI reproj (px)",              roi_fill),
+        ("PnP_2D_mean_px",            "PnP 2D\nmean (px)",            pc_fill),
+        ("PnP_3D_mean_mm",            "PnP 3D\nmean (mm)",            pc_fill),
+        ("PnP_3D_median_mm",          "PnP 3D\nmedian (mm)",          pc_fill),
+        ("PnP_lower_3D",              "Lower 3D\n(PnP vs H)",         pc_fill),
         ("status",                    "Status",                       meta_fill),
     ]
 
