@@ -146,7 +146,29 @@ def resolve(acq_cfg, camera_type=None, data_root=None):
         "probe_tip_flange_R": tip_R,          # None = flange orientation
         "probe_tip_source": tip_src,          # tcp.json | CAD | None
         "stl_dir": stl_dir,
+        "_ee_cfg": ee,
+        "_data_root": root,
     }
+
+
+def stl_tip_T_m(spec):
+    """The probe tip from Probe.stl (spectra/calibration/probe.py stl_tip_frame)
+    in the flange, 4x4 in metres; None without a probe or when it cannot be
+    computed. Cached in ``spec``."""
+    if not spec or not spec.get("probe"):
+        return None
+    if "_stl_tip_T_m" not in spec:
+        T = None
+        try:
+            from spectra.calibration.probe import stl_tip_frame
+            T, _ = stl_tip_frame(spec.get("_ee_cfg") or {}, spec.get("_data_root"))
+            T = np.array(T, float)
+            T[:3, 3] /= 1000.0
+        except (Exception, SystemExit) as e:
+            print(f"[end_effector] probe STL tip not available ({e})")
+            T = None
+        spec["_stl_tip_T_m"] = T
+    return spec["_stl_tip_T_m"]
 
 
 def load_bodies(spec):

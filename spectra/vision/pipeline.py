@@ -1020,6 +1020,17 @@ def _write_outputs(
         colors=aligned_colors.astype(np.uint8),
         confidence=aligned_confidence.astype(np.float32),
     )
+    # light copy for the Rerun quick look on the robot PC (spectra/vision/quicklook.py):
+    # the job host sends it back instead of the full cloud
+    from .quicklook import PREVIEW_MAX_POINTS, PREVIEW_NAME
+    n_cloud = len(aligned_cloud)
+    sel = (np.sort(np.random.default_rng(0).choice(n_cloud, PREVIEW_MAX_POINTS, replace=False))
+           if n_cloud > PREVIEW_MAX_POINTS else slice(None))
+    np.savez_compressed(
+        run_dir / PREVIEW_NAME,
+        points=aligned_cloud[sel].astype(np.float32),
+        colors=aligned_colors[sel].astype(np.uint8),
+    )
 
     save_pointcloud_as_ply(
         run_dir / "surface.ply",

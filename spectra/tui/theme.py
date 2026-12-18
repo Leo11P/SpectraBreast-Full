@@ -151,6 +151,8 @@ Button.sel { background: $primary 35%; text-style: bold; }
 #jogpad { height: auto; }
 #jogbanner { height: 1; background: $boost; color: $text-muted; padding: 0 1; }
 #jogbanner.active { background: $warning 40%; color: $text; text-style: bold; }
+#padinfo { height: 1; padding: 0 1; }
+#padinfo.active { background: $warning 25%; }
 .padrow { height: 1; margin-top: 1; }
 .padrow Button { width: 1fr; max-width: 17; margin-right: 1; }
 .padrow Button.motion { background: $boost; }

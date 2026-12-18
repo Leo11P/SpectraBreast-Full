@@ -32,6 +32,7 @@ COLLISION_EDGE_RADIUS_M = 0.0015  # collision box border (Boxes3D)
 PREF_W, PREF_H, PREF_FPS = 1280, 800, 15
 PROBE_TIP_FLANGE_M = None         # probe tip in the flange frame (m), None = no probe mounted
 PROBE_TIP_FLANGE_R = None         # its orientation (3x3, tcp.json), None = the flange axes
+PROBE_STL_TIP_FLANGE_T = None     # the tip from Probe.stl in the flange (4x4, m), None = not drawn
 TOOL_MESH_COLOR = [255, 165, 0, 90]   # end-effector CAD meshes (semi-transparent)
 PROBE_TIP_AXIS_M = 0.02           # length of the probe tip axes
 
@@ -72,7 +73,14 @@ def _resolve_mesh_paths(urdf_path):
 
 
 def _check_urdf_meshes(urdf_path):
-    """Checks that the STL meshes exist; otherwise exits with a clear message."""
+    """Checks that the URDF and its STL meshes exist; otherwise exits with a clear message."""
+    if not os.path.isfile(urdf_path):
+        readme = os.path.join(os.path.dirname(urdf_path), "..", "README.md")
+        raise SystemExit(
+            f"Missing robot URDF (needed by the Rerun visualisation, not in git):\n  - {urdf_path}"
+            f"\n\nCopy fairino_description/urdf/ and meshes/ as described in:\n"
+            f"  {os.path.normpath(readme)}"
+        )
     missing = [p for p in _resolve_mesh_paths(urdf_path) if not os.path.isfile(p)]
     if missing:
         readme = os.path.join(os.path.dirname(urdf_path), "..", "README.md")
@@ -125,7 +133,7 @@ def _frame_name(name):
     return "ee_" + "".join(c if c.isalnum() else "_" for c in name.lower())
 
 
-def log_tool(T_flange, meshes, tip_flange_m=None, tip_flange_R=None):
+def log_tool(T_flange, meshes, tip_flange_m=None, tip_flange_R=None, stl_tip_T=None):
     """The end-effector as it is mounted (acquisition.end_effector): the CAD
     meshes (probe + flange connector + camera, ...) and the probe tip frame,
     under world/tool. Never hidden by a cell layout (unlike world/collision),
@@ -135,6 +143,7 @@ def log_tool(T_flange, meshes, tip_flange_m=None, tip_flange_R=None):
     meshes: [(name, vertices_m [N,3], faces [M,3])] in the flange frame.
     tip_flange_m: probe tip in the flange (m), None = no probe.
     tip_flange_R: its orientation in the flange (3x3, tcp.json), None = the flange axes.
+    stl_tip_T: the tip from Probe.stl in the flange (4x4, m): world/tool/probe_stl_tip.
     Meshes are logged once (static); only the transforms are re-logged."""
     import rerun as rr
 
@@ -171,6 +180,20 @@ def log_tool(T_flange, meshes, tip_flange_m=None, tip_flange_R=None):
                                labels=["", "", "probe tip"]),
                    static=True)
             _LOGGED_MESHES.add("probe_tip")
+    if stl_tip_T is not None:
+        T_s = T_flange @ np.asarray(stl_tip_T, float)
+        entity = f"{TOOL_ROOT}/probe_stl_tip"
+        rr.log(entity, rr.Transform3D(translation=T_s[:3, 3], mat3x3=T_s[:3, :3],
+                                      parent_frame="wrist3_link", child_frame="probe_stl_tip"),
+               static=True)
+        if "probe_stl_tip" not in _LOGGED_MESHES:
+            L = PROBE_TIP_AXIS_M
+            rr.log(f"{entity}/axes", rr.CoordinateFrame("probe_stl_tip"),
+                   rr.Arrows3D(origins=[[0, 0, 0]] * 3, vectors=[[L, 0, 0], [0, L, 0], [0, 0, L]],
+                               colors=[[255, 120, 120], [120, 255, 120], [120, 120, 255]],
+                               labels=["", "", "probe stl tip"]),
+                   static=True)
+            _LOGGED_MESHES.add("probe_stl_tip")
 
 
 def _log_tool(col_model):
@@ -181,7 +204,8 @@ def _log_tool(col_model):
     meshes = [(name, *geom) for name, kind, _T, geom in col_model.tool_bodies_in_flange()
               if kind == "mesh"]
     if meshes or PROBE_TIP_FLANGE_M is not None:
-        log_tool(col_model.T_flange2tcp, meshes, PROBE_TIP_FLANGE_M, PROBE_TIP_FLANGE_R)
+        log_tool(col_model.T_flange2tcp, meshes, PROBE_TIP_FLANGE_M, PROBE_TIP_FLANGE_R,
+                 PROBE_STL_TIP_FLANGE_T)
 
 
 def _log_collision_boxes(col_model, joints_deg):

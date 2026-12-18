@@ -230,7 +230,14 @@ def run_targets(cfg, vision_dir: Optional[Path] = None) -> dict[str, Any]:
             print(f"[validation] no vision run for this date: using {vision_dir}")
     out = output_dir(cfg, "robot")
     path = out / TARGETS_JSON
-    if (out / TOUCHES_JSON).is_file():
+    touches = out / TOUCHES_JSON
+    blind = False
+    if touches.is_file():                 # touches made BEFORE any prediction do not freeze it
+        try:
+            blind = json.loads(touches.read_text(encoding="utf-8")).get("targets_sha256") is None
+        except ValueError:
+            blind = False
+    if touches.is_file() and (path.is_file() or not blind):
         raise SystemExit(f"[validation] {path} is frozen: {out / TOUCHES_JSON} exists (touches "
                          "made against it). Move that folder away to start the robot validation "
                          "of this sample again.")

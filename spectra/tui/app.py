@@ -36,7 +36,7 @@ import copy
 import json
 
 from . import config_io, schema, theme
-from .procs import REPO, CommandRunner, RobotAgent, ViewerAgent, _env
+from .procs import REPO, CommandRunner, GamepadAgent, RobotAgent, ViewerAgent, _env
 from .robot_tab import RobotTab
 from .run_tab import BY_ID, RunTab
 from .setup_tab import SetupTab
@@ -83,6 +83,7 @@ class SpectraTUI(App):
         self.runner = CommandRunner()
         self.robot = RobotAgent(self._agent_text, self._robot_status, self._robot_event)
         self.viewer = ViewerAgent(self._agent_text, self._viewer_stats)
+        self.gamepad = GamepadAgent(self._agent_text, self._gamepad_event)
         # every console line also goes to the Rerun window (/console/<source>)
         self.rr_console = RerunConsole(enabled=start_agents)
         # Run-tab parameters changed for the next runs only (dotted path -> value),
@@ -160,6 +161,7 @@ class SpectraTUI(App):
         if self.start_agents:
             self.robot.start()
             self.viewer.start()
+            self.gamepad.start()
             self.log_line("robot agent + live viewer started (they reconnect by themselves)",
                           MUTED, "tui")
         self.set_interval(1.0, self._safe(self._poll))
@@ -180,7 +182,7 @@ class SpectraTUI(App):
         self.rr_console.stop()
         if self.runner.busy:
             self.runner.interrupt()
-        for a in (self.robot, self.viewer):
+        for a in (self.gamepad, self.robot, self.viewer):
             try:
                 await a.stop(wait=2.0)
             except Exception:
@@ -1029,8 +1031,25 @@ class SpectraTUI(App):
             pass
 
     def _robot_event(self, d: dict) -> None:
+        if d.get("type") == "vel":            # continuous (controller) jog
+            try:
+                from .robot_tab import JogPad
+                self.query_one(JogPad).vel_event(d)
+            except Exception:
+                pass
+            if d.get("state") == "end" and not d.get("ok"):     # a release is not news
+                self.log_line(f"[robot] {d.get('msg')}", ERR, "robot")
+            return
         if d.get("type") == "event":
             self.log_line(f"[robot] {d.get('msg')}", WARN, "robot")
+
+    def _gamepad_event(self, d: dict) -> None:
+        """PS4 / game controller -> the Cartesian jog pad (Robot tab)."""
+        try:
+            from .robot_tab import JogPad
+            self.query_one(JogPad).gamepad_event(d)
+        except Exception as e:                 # never let the controller break the TUI
+            self.log_line(f"gamepad: {type(e).__name__}: {e}", ERR, "tui")
 
     def _viewer_stats(self, d: dict) -> None:
         pass                                  # pills read viewer.stats every second

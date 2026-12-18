@@ -254,7 +254,7 @@ class RobotAgent(LineAgent):
         if t == "status":
             self.status, self.t_status = d, time.time()
             self.on_status(d)
-        elif t in ("event", "reply"):
+        elif t in ("event", "reply", "vel"):
             self.on_event(d)
 
     def on_stopped(self, rc):
@@ -310,3 +310,42 @@ class ViewerAgent(LineAgent):
         if not self.alive:
             return {"ok": True, "msg": "viewer not running"}
         return await self.request("camera resume", timeout=5)
+
+
+class GamepadAgent(LineAgent):
+    """`python -I spectra/gamepad.py`: reads the PS4 / game controller and
+    reports held motions + button presses; the JogPad decides what moves.
+    Run as a script (not -m): the spectra package would load OpenCV's SDL2
+    next to pygame's (see spectra/gamepad.py)."""
+    name = "gamepad"
+
+    def __init__(self, on_text, on_pad):
+        super().__init__(on_text)
+        self.on_pad = on_pad
+        self.connected = False
+        self.pad_name = ""
+        self.msg = "starting…"
+        self.unavailable = False
+
+    def argv(self):
+        return [sys.executable, "-I", str(REPO / "spectra" / "gamepad.py")]
+
+    def on_json(self, d):
+        if d.get("type") == "pad":
+            changed = (bool(d.get("connected")) != self.connected
+                       or d.get("name", "") != self.pad_name)
+            self.connected, self.pad_name = bool(d.get("connected")), d.get("name", "")
+            self.unavailable = bool(d.get("unavailable"))
+            if d.get("msg"):
+                self.msg = d["msg"]
+            if d.get("beat") and not changed:
+                return
+        self.on_pad(d)
+
+    def on_stopped(self, rc):
+        self.connected, self.pad_name, self.msg = False, "", f"gamepad helper exited ({rc})"
+        self.on_pad({"type": "pad", "connected": False, "name": "", "msg": self.msg})
+        self.on_pad({"type": "hold", "action": None, "mag": 0.0})
+
+    async def set_armed(self, on: bool) -> None:
+        await self.send(f"armed {1 if on else 0}")
