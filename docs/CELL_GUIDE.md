@@ -35,7 +35,9 @@ While the robot works, only two windows need to be open: **the TUI**
 | **6 Guide** | this page, with a live readiness check of this PC |
 
 Global keys: **h** run the hardware self-tests · **o** open this sample's
-results in Rerun · **v** restart the live viewer · **x** stop the running
+results in Rerun · **v** restart the live viewer · **ctrl+l** live camera in
+Rerun on/off (off by default: the TUI then leaves the camera free for commands,
+Vimba X Viewer and other tools) · **x** stop the running
 command · **ctrl+s** camera snapshot · **ctrl+w** robot web UI · **q** quit
 (asks first if something is running). Letter keys inside the jog pad (W A S D …)
 only act while the pad has the focus.
