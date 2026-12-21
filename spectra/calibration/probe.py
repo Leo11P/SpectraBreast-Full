@@ -229,6 +229,9 @@ def probe_in_cad(ee, stl_dir):
                      "probe mounts: export it in the assembly frame.")
 
 
+TIP_FACE_BAND_MM = 0.1   # end face of Probe.stl: vertices this close to its farthest one
+
+
 def fit_revolution_axis(T, ref_point, length_mm=TIP_FIT_LENGTH_MM, iters=20):
     """Axis of the tip of a mesh (triangles T, any frame), oriented from the
     body to the tip. Start: principal direction of the whole mesh; then the
@@ -283,7 +286,33 @@ def cad_axis(ee_cfg, data_root):
     C = end_effector.cad_to_flange_matrix(ee_cfg.get("cad_to_flange") or {})
     info["source"] = how
     info["tip_end_flange_mm"] = C[:3, :3] @ info.pop("tip_end") + C[:3, 3]
+    # the physical end of the mesh: centre of its end face (vertices within
+    # TIP_FACE_BAND_MM of the farthest one along the axis). The fitted axis
+    # need not pass through it (the tip is not an exact body of revolution).
+    P = T_cad.reshape(-1, 3)
+    sa = (P - tip_cad) @ a
+    info["tip_apex_flange_mm"] = C[:3, :3] @ P[sa > sa.max() - TIP_FACE_BAND_MM].mean(0) + C[:3, 3]
+    info["apex_off_axis_mm"] = float(np.linalg.norm(np.cross(
+        info["tip_apex_flange_mm"] - info["tip_end_flange_mm"], C[:3, :3] @ a)))
     return C[:3, :3] @ a, C[:3, :3] @ tip_cad + C[:3, 3], info
+
+
+def stl_tip_frame(ee_cfg, data_root):
+    """The probe tip from Probe.stl as a frame in the FLANGE: (T 4x4 mm, info).
+    Origin: the centre of the mesh's end face (the physical end of the probe);
+    +Z: the fitted tip axis; X: the flange X made orthogonal. (The calibrated one is tcp.json's T_flange_tip.)"""
+    axis, cad_point, info = cad_axis(ee_cfg, data_root)
+    z = np.asarray(axis, float) / np.linalg.norm(axis)
+    x = np.array([1.0, 0.0, 0.0]) - z[0] * z
+    if np.linalg.norm(x) < 1e-6:
+        x = np.array([0.0, 1.0, 0.0]) - z[1] * z
+    x /= np.linalg.norm(x)
+    T = np.eye(4)
+    T[:3, :3] = np.c_[x, np.cross(z, x), z]
+    T[:3, 3] = np.asarray(info["tip_apex_flange_mm"], float)
+    info["axis_flange"] = z
+    info["cad_point_flange_mm"] = np.asarray(cad_point, float)
+    return T, info
 
 
 # --------------------------------------------------------------------- data ---

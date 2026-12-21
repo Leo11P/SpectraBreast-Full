@@ -476,8 +476,35 @@ class CartesianJog:
         self.motion = acquire.motion_cfg(acq)              # MoveJ smoothing (acquisition.motion)
         if self.T_cam is not None:
             col.T_CAM2GRIPPER_MM = self.T_cam.copy()
+        # floor (lowest allowed z of every link and of the end effector, base
+        # frame): acquisition.collision.jog_floor_mm (120 mm) for the keyboard
+        # steps and the moves to saved poses; controller_floor_mm (just above the
+        # surface the cassette lies on) only for the controller's continuous jog,
+        # which has to bring the probe tip onto the sample (VelocityJog, vel_session)
+        cc = acq.get("collision") or {}
+        self.floor_mm = float(cc.get("jog_floor_mm", 120.0))
+        self.pad_floor_mm = float(cc.get("controller_floor_mm", self.floor_mm))
+        col.MIN_Z_MM = self.floor_mm
+        # the shoulder / upper-arm housings are always low (collision_fr5 defaults):
+        # the config's floor_per_link_mm adds to them
+        if not hasattr(col, "_FLOOR_PER_LINK_DEFAULT"):
+            col._FLOOR_PER_LINK_DEFAULT = dict(col.FLOOR_PER_LINK_MM)
+        col.FLOOR_PER_LINK_MM = {**col._FLOOR_PER_LINK_DEFAULT,
+                                 **{k: float(v) for k, v in (cc.get("floor_per_link_mm") or {}).items()}}
+        col.FLOOR_IGNORE_LINKS = {"base_link"}
+        self.col = col
+        # the mounted end effector (probe, camera body...) in the collision check,
+        # as in the acquisition; the probe tip frame only from its calibration
+        self.T_tip, ee_note = probe_tip_T(acq), ""
+        try:
+            import end_effector as ee
+            spec = ee.resolve(acq, (acq.get("camera") or {}).get("type"), str(REPO / "DATA"))
+            ee.apply_to_collision_module(col, spec)
+        except (Exception, SystemExit) as e:
+            ee_note = f" (end effector not in the collision check: {e})"
         self.model = FR5CollisionModel(verbose=False)
-        self.warning = "" if self.T_cam is not None else " (no hand-eye: camera frame = flange)"
+        self.warning = ("" if self.T_cam is not None else " (no hand-eye: camera frame = flange)") \
+            + ee_note
         # wrist3_link (URDF) -> flange offset, so the collision check puts the
         # camera box where it really is (same as collision_guard.validate)
         try:
@@ -493,8 +520,24 @@ class CartesianJog:
     def joints(self):
         return [float(v) for v in self.rpc.robot_state_pkg.jt_cur_pos]
 
+    def frame_in_flange(self, frame: str):
+        """4x4 (mm) of a jog frame in the flange; None = not available (probe
+        without calibration). base: None as well (base axes, flange point)."""
+        np = self.np
+        if frame == "tool":
+            return np.eye(4)
+        if frame == "camera":
+            return self.T_cam if self.T_cam is not None else np.eye(4)
+        if frame == "probe":
+            return self.T_tip
+        return None
+
     # queued, blended steps: a held key gives one continuous motion
     _goal = None                              # (T flange mm, q deg, time) of the last MoveL sent
+    _stopped = False                          # set by STOP (other thread): forget _goal
+
+    def stopped(self) -> None:
+        self._stopped = True
     MAX_QUEUE = 2                             # steps ahead: release the key -> stops within ~1
 
     def moving(self) -> bool:
@@ -553,6 +596,8 @@ class CartesianJog:
         if not (0 < step <= MAX_JOG_STEP[unit]) or not (0 < vel <= MAX_JOG_VEL):
             return {"ok": False, "msg": f"step must be (0, {MAX_JOG_STEP[unit]:g}] {unit}, "
                                         f"speed (0, {MAX_JOG_VEL:g}] %"}
+        if self._stopped:                      # STOP since the last step: start afresh
+            self._stopped, self._goal = False, None
         if verb == "move":
             why = motion_block(self.rpc)
             if why:
@@ -579,8 +624,10 @@ class CartesianJog:
             Tn[:3, :3] = D[:3, :3] @ T[:3, :3]
         elif frame == "tool":
             Tn = T @ D
-        elif frame == "camera":
-            Tc = self.T_cam if self.T_cam is not None else np.eye(4)
+        elif frame in ("camera", "probe"):     # axes of that frame, about its origin
+            Tc = self.frame_in_flange(frame)
+            if Tc is None:
+                return {"ok": False, "msg": PROBE_MISSING}
             Tn = T @ Tc @ D @ np.linalg.inv(Tc)
         else:
             return {"ok": False, "msg": f"unknown frame {frame!r}"}
@@ -663,6 +710,236 @@ class CartesianJog:
                 + ("" if miss < 0.2 else " — NOT at the target") + f" · {smooth}"}
 
 
+PROBE_MISSING = ("no probe tip calibration (DATA/probe_calibration/output/tcp.json): "
+                 "run `spectra calibrate` (probe tip) first")
+
+
+def probe_tip_T(acq: dict):
+    """4x4 (mm) of the CALIBRATED probe tip in the flange (tcp.json), or None.
+    The CAD estimate is not used to jog about: the tip must be measured."""
+    _acq_import()
+    import numpy as np
+    import end_effector as ee
+    cal = ee.calibrated_tip(str(REPO / "DATA"))
+    if cal is None:
+        return None
+    T = np.eye(4)
+    T[:3, 3] = cal[0]
+    if cal[1] is not None:
+        T[:3, :3] = cal[1]
+    return T
+
+
+# ------------------------------------------------- velocity jog (controller)
+# A held stick moves the arm CONTINUOUSLY: Cartesian velocity -> joint rates
+# (damped least squares on the URDF Jacobian of the flange) integrated every
+# VJ_PERIOD and streamed with ServoJ, like the acquisition's servo transfers.
+# Every cycle the pose VJ_LOOKAHEAD_S ahead along the current motion is
+# collision-checked (URDF + end effector + floor + joint limits): unsafe -> the
+# arm holds where it is. The TUI re-sends the command every ~0.1 s while the
+# stick is held; nothing new for VJ_DEADMAN_S -> it ramps down and stops.
+VJ_PERIOD = 0.016
+VJ_MAX_LIN = 60.0          # mm/s
+VJ_MAX_ANG = 30.0          # deg/s
+VJ_ACC_LIN = 150.0         # mm/s² (start / stop ramps)
+VJ_ACC_ANG = 90.0          # deg/s²
+VJ_MAX_QD = 40.0           # deg/s, any joint
+VJ_LOOKAHEAD_S = 0.4
+VJ_DEADMAN_S = 0.35
+VJ_IDLE_END_S = 0.25       # stopped this long with nothing held -> servo mode ends
+VJ_TRACK_TOL = 3.0         # deg: commanded vs actual joints
+VJ_EPS = 1e-4
+VJ_PIVOT_GAIN = 5.0         # 1/s: a rotation's pivot is held where it began
+VJ_SING, VJ_DAMP = 0.3, 0.3  # damped least squares: from σ_min < VJ_SING, up to λ = VJ_DAMP
+
+
+class VelocityJog:
+    """One continuous jog session (ServoMoveStart ... ServoMoveEnd) on the
+    agent's main RPC. Driven by `update()` / `tick()` from the agent loop."""
+
+    def __init__(self, cj: CartesianJog):
+        import numpy as np
+        self.np, self.cj, self.rpc, self.model = np, cj, cj.rpc, cj.model
+        self.q = np.array(cj.joints(), float)          # commanded joints, deg
+        self.v = np.zeros(6)                           # flange twist: mm/s, deg/s (base)
+        self.target = None                             # (frame, axis, sign, speed)
+        self.t_cmd = 0.0
+        self.latched = ""                              # refused: wait for a release
+        self.t_still = None
+        self.anchor = None                             # ((frame, axis), pivot mm): rotations
+
+    # -- kinematics (URDF, metres inside) ---------------------------------
+    def flange_T(self, q_deg):
+        np = self.np
+        T = self.model.fk(np.deg2rad(q_deg))["wrist3_link"] @ self.model.T_flange2tcp
+        return T
+
+    def jacobian(self, q_deg):
+        """6x6: d[p (mm), w (deg)] / dq (deg) of the flange, base frame."""
+        np = self.np
+        h = 1e-3                                           # deg
+        T0 = self.flange_T(q_deg)
+        J = np.zeros((6, 6))
+        for i in range(6):
+            dq = np.array(q_deg, float)
+            dq[i] += h
+            T1 = self.flange_T(dq)
+            J[:3, i] = (T1[:3, 3] - T0[:3, 3]) * 1000.0 / h
+            dR = T1[:3, :3] @ T0[:3, :3].T
+            w = np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]]) / 2.0
+            J[3:, i] = np.degrees(w) / h
+        return J, T0
+
+    def desired_twist(self, T0):
+        """Flange twist (mm/s, deg/s, base) for the held target at flange pose T0 (m)."""
+        np = self.np
+        out = np.zeros(6)
+        if self.target is None or self.latched:
+            return out
+        frame, axis, sign, speed = self.target
+        k = AXES.index(axis)
+        s = 1.0 if sign == "+" else -1.0
+        if frame == "base":                   # base axes, about the flange point
+            u, p_F = np.eye(3)[k % 3], T0[:3, 3]
+        else:
+            Tf = self.cj.frame_in_flange(frame)
+            TF = T0.copy()
+            TF[:3, 3] *= 1000.0                         # mm
+            TF = TF @ Tf
+            u, p_F = TF[:3, k % 3], TF[:3, 3] / 1000.0
+        if k < 3:
+            self.anchor = None
+            out[:3] = u * s * min(speed, VJ_MAX_LIN)
+        else:
+            # the pivot (probe tip, camera centre, flange) stays where the rotation
+            # began: integration drift is pulled back (VJ_PIVOT_GAIN, 1/s)
+            key = (frame, axis)
+            if self.anchor is None or self.anchor[0] != key:
+                self.anchor = (key, p_F * 1000.0)
+            w = u * s * min(speed, VJ_MAX_ANG)          # deg/s
+            r = (T0[:3, 3] - p_F) * 1000.0              # mm, frame origin -> flange
+            v_pivot = (self.anchor[1] - p_F * 1000.0) * VJ_PIVOT_GAIN
+            out[:3] = v_pivot + np.cross(np.radians(w), r)   # mm/s
+            out[3:] = w
+        return out
+
+    # -- commands ------------------------------------------------------------
+    def update(self, args) -> str:
+        """vel FRAME AXIS SIGN SPEED | vel stop. Returns an error or ''."""
+        self.t_cmd = time.time()
+        if not args or args[0] in ("stop", "0"):
+            self.target, self.latched, self.anchor = None, "", None
+            return ""
+        if len(args) != 4 or args[1] not in AXES or args[2] not in "+-":
+            return "vel FRAME AXIS SIGN SPEED"
+        frame = args[0]
+        if frame not in ("base", "tool", "camera", "probe"):
+            return f"unknown frame {frame!r}"
+        if frame == "probe" and self.cj.T_tip is None:
+            return PROBE_MISSING
+        self.target = (frame, args[1], args[2], max(0.0, float(args[3])))
+        return ""
+
+    # -- one servo cycle -----------------------------------------------------
+    def tick(self):
+        """Next joint command (deg) and an event message ('' = none), or
+        raises RuntimeError to abort the session."""
+        np = self.np
+        p = self.rpc.robot_state_pkg
+        if int(p.main_code):
+            raise RuntimeError(f"controller error {int(p.main_code)}/{int(p.sub_code)}")
+        if int(p.EmergencyStop):
+            raise RuntimeError("E-STOP pressed")
+        actual = np.array([float(v) for v in p.jt_cur_pos])
+        lag = float(np.max(np.abs(actual - self.q)))
+        if lag > VJ_TRACK_TOL:
+            raise RuntimeError(f"the arm does not follow ({lag:.1f}° behind)")
+        if self.target is not None and time.time() - self.t_cmd > VJ_DEADMAN_S:
+            self.target = None                          # TUI silent: ramp down
+        J, T0 = self.jacobian(self.q)
+        v_des = self.desired_twist(T0)
+        # one factor for the whole twist: a rotation about the probe tip needs its
+        # linear and angular parts to grow together, or the tip slides on the ramp
+        dv = v_des - self.v
+        f = 1.0
+        for sl, acc in ((slice(0, 3), VJ_ACC_LIN), (slice(3, 6), VJ_ACC_ANG)):
+            n = float(np.linalg.norm(dv[sl]))
+            if n > acc * VJ_PERIOD:
+                f = min(f, acc * VJ_PERIOD / n)
+        self.v = self.v + dv * f
+        if float(np.max(np.abs(self.v))) < VJ_EPS:
+            self.v[:] = 0.0
+            return self.q.copy(), ""
+        # damped least squares: slows down near singularities instead of flipping
+        sig = np.linalg.svd(J, compute_uv=False)
+        # σ_min ≈ 0.7-0.8 in normal poses, → 0.005-0.05 at the wrist / elbow singularities
+        lam2 = 0.0 if sig[-1] > VJ_SING else (1.0 - (sig[-1] / VJ_SING) ** 2) * VJ_DAMP ** 2
+        qd = J.T @ np.linalg.solve(J @ J.T + lam2 * np.eye(6), self.v)     # deg/s
+        m = float(np.max(np.abs(qd)))
+        if m > VJ_MAX_QD:
+            qd *= VJ_MAX_QD / m
+            self.v *= VJ_MAX_QD / m
+        q_next = self.q + qd * VJ_PERIOD
+        look = self.q + qd * max(VJ_LOOKAHEAD_S, float(np.max(np.abs(self.v[:3]))) / VJ_ACC_LIN)
+        chk = self.model.check_config(list(look))
+        if not chk.get("is_safe", False):
+            from collision_fr5 import format_report
+            self.v[:] = 0.0
+            self.latched = "refused: " + format_report(chk).replace("\n", " ")
+            return self.q.copy(), self.latched
+        return q_next, ""
+
+    def idle(self) -> bool:
+        """Nothing held and stopped long enough -> the session can end."""
+        if self.target is not None or float(self.np.max(self.np.abs(self.v))) > 0:
+            self.t_still = None
+            return False
+        self.t_still = self.t_still or time.time()
+        return time.time() - self.t_still > VJ_IDLE_END_S
+
+
+RECORD_MAX_N = 200
+
+
+def record_states(cj: CartesianJog, n: int = 1, period: float = 0.1,
+                  settle_s: float = 3.0) -> dict:
+    """N robot states while the arm is still (probe touches, spectra/validation/
+    touches.py): joints, controller flange pose (tool 0) and TCP pose, tool /
+    user ids. Waits up to ``settle_s`` for a jog to come to rest; refuses if the
+    arm is still moving then."""
+    acquire, rpc = cj.acquire, cj.rpc
+    n = max(1, min(RECORD_MAX_N, int(n)))
+    period = max(0.02, min(2.0, float(period)))
+    t_end = time.time() + settle_s
+    while cj.moving() and time.time() < t_end:
+        time.sleep(0.02)
+    if cj.moving():
+        return {"ok": False, "msg": "the arm is moving: release the controller first"}
+    time.sleep(0.15)                          # past the servo filter's last packets
+    states, t0 = [], time.time()
+    for i in range(n):
+        p = rpc.robot_state_pkg
+        q = [float(v) for v in p.jt_cur_pos]
+        e, fp = acquire._pair(rpc.GetActualToolFlangePose(0))
+        if e != 0 or fp is None:
+            return {"ok": False, "msg": f"flange pose unavailable (code {e})"}
+        e2, tcp = acquire._pair(rpc.GetActualTCPPose(0))
+        states.append({"i": i, "t": round(time.time() - t0, 4),
+                       "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "joints": [round(v, 5) for v in q],
+                       "flange_pose": [round(float(v), 5) for v in fp],
+                       "tcp_pose": [round(float(v), 5) for v in tcp] if e2 == 0 and tcp else None,
+                       "tool": int(p.tool), "user": int(p.user),
+                       "robot_state": int(p.robot_state), "moving": bool(cj.moving())})
+        if i + 1 < n:
+            time.sleep(period)
+    spread = max(max(s["joints"][j] for s in states) - min(s["joints"][j] for s in states)
+                 for j in range(6))
+    return {"ok": True, "states": states, "joints_spread_deg": round(spread, 4),
+            "msg": f"recorded {n} robot state(s)"
+                   + (f", joints moved {spread:.3f}° meanwhile" if spread > 0.05 else "")}
+
+
 def serve(acq: dict) -> int:
     """Old IK-only jog server (kept for the CLI): one command per stdin line."""
     def out(d):
@@ -724,7 +1001,8 @@ def agent(acq: dict) -> int:
     ip = (acq.get("robot") or {}).get("ip", "192.168.58.2")
     lock = threading.Lock()
     cmds: "queue.Queue[tuple[str, list[str]]]" = queue.Queue()
-    st = {"rpc": None, "rpc_stop": None, "cj": None, "quit": False}
+    st = {"rpc": None, "rpc_stop": None, "cj": None, "quit": False, "vel_abort": False,
+          "last_status": {}}
 
     def out(d):
         line = "__JSON__" + json.dumps(d, default=str)
@@ -736,6 +1014,9 @@ def agent(acq: dict) -> int:
         out(dict(kw, type="reply", id=cid, cmd=cmd, ok=bool(ok), msg=msg))
 
     def stop_now(cid):
+        st["vel_abort"] = True                # a velocity jog ends at once
+        if st["cj"] is not None:              # the next jog step starts from the real pose
+            st["cj"].stopped()
         r = st["rpc_stop"] or st["rpc"]
         if r is None:
             reply(cid, "stop", False, "robot not connected")
@@ -794,11 +1075,122 @@ def agent(acq: dict) -> int:
             close()
             return str(e)
 
+    def light_status(rpc):
+        """Status from the state stream only (no RPC call): during a servo stream."""
+        p = rpc.robot_state_pkg
+        return dict(st["last_status"], type="status", connected=True, ip=ip,
+                    state=ROBOT_STATE.get(p.robot_state, str(p.robot_state)),
+                    estop=bool(p.EmergencyStop), error=[int(p.main_code), int(p.sub_code)],
+                    joints=[round(float(v), 2) for v in p.jt_cur_pos],
+                    tcp=[round(float(v), 1) for v in p.tl_cur_pos], jogging=True)
+
+    def vel_session(cid, args):
+        """Controller jog: with the controller floor (CartesianJog.pad_floor_mm),
+        the strict one again afterwards, however the session ends."""
+        if st["cj"] is None:
+            st["cj"] = CartesianJog(st["rpc"], acq)
+        cj = st["cj"]
+        cj.col.MIN_Z_MM = cj.pad_floor_mm
+        try:
+            _vel_session(cid, args)
+        finally:
+            cj.col.MIN_Z_MM = cj.floor_mm
+
+    def _vel_session(cid, args):
+        """Continuous jog (VelocityJog) until released / STOP / refused. Runs in
+        the main loop; other commands wait (or are refused) meanwhile."""
+        rpc = st["rpc"]
+        if not args or args[0] in ("stop", "0"):
+            reply(cid, "vel", True, "not jogging")
+            return
+        if st["cj"] is None:
+            st["cj"] = CartesianJog(rpc, acq)
+        cj = st["cj"]
+        t_wait = time.time() + 1.5                  # right after a jog the controller still
+        while cj.moving() and time.time() < t_wait:  # reports motion for a moment
+            time.sleep(0.02)
+        why = motion_block(rpc) or ("the arm is still moving" if cj.moving() else "")
+        if why:
+            reply(cid, "vel", False, why)
+            return
+        vj = VelocityJog(cj)
+        err = vj.update(args)
+        if err:
+            reply(cid, "vel", False, err)
+            return
+        rc = rpc.ServoMoveStart()
+        rc = rc[0] if isinstance(rc, (list, tuple)) else rc
+        if rc != 0:
+            reply(cid, "vel", False, f"ServoMoveStart code {rc}" + cj._mode_hint())
+            return
+        st["vel_abort"] = False
+        reply(cid, "vel", True, f"continuous jog {' '.join(args[:3])}" + cj.warning)
+        end, ok, t_stat = "released", True, 0.0
+        deadline = time.perf_counter()
+        try:
+            while True:
+                while not cmds.empty():                  # updates from the TUI
+                    c_id, parts = cmds.get_nowait()
+                    if parts[0] == "vel":
+                        e = vj.update(parts[1:])
+                        if c_id:                           # a (re)start while still running:
+                            reply(c_id, "vel", not e, e or "continuous jog continues")
+                    elif c_id:
+                        reply(c_id, parts[0], False, "continuous jog running: release first")
+                if st["vel_abort"]:
+                    end, ok = "STOP", False
+                    break
+                if st["quit"]:
+                    end = "agent quitting"
+                    break
+                if vj.idle():
+                    break
+                q_next, msg = vj.tick()
+                if msg:
+                    out({"type": "vel", "state": "refused", "msg": msg})
+                deadline += VJ_PERIOD
+                now = time.perf_counter()
+                if deadline > now:
+                    time.sleep(deadline - now)
+                elif now - deadline > VJ_PERIOD:          # late: resync, no catch-up burst
+                    deadline = now
+                rc = rpc.ServoJ([float(v) for v in q_next], [0.0, 0.0, 0.0, 0.0], cmdT=VJ_PERIOD)
+                rc = rc[0] if isinstance(rc, (list, tuple)) else rc
+                if rc != 0:
+                    raise RuntimeError(f"ServoJ code {rc}")
+                vj.q = vj.np.asarray(q_next, float)
+                if time.time() - t_stat > AGENT_STATUS_S:
+                    t_stat = time.time()
+                    out(light_status(rpc))
+        except Exception as e:
+            end, ok = f"{e}", False
+            try:
+                rpc.StopMotion()
+            except Exception:
+                pass
+        finally:
+            try:
+                rpc.ServoMoveEnd()
+            except Exception:
+                pass
+            cj._goal = None
+        out({"type": "vel", "state": "end", "ok": ok, "msg": f"continuous jog ended: {end}"})
+        if not ok:
+            out({"type": "event", "msg": f"continuous jog stopped: {end}"})
+
     def run_cmd(cid, parts):
         verb, args = parts[0], parts[1:]
         rpc = st["rpc"]
         if rpc is None:
-            reply(cid, verb, False, "robot not connected")
+            if cid:
+                reply(cid, verb, False, "robot not connected")
+            return
+        if verb == "vel":
+            if cid:                            # id-less = update of an ended session: dropped
+                try:
+                    vel_session(cid, args)
+                except Exception as e:
+                    reply(cid, verb, False, f"{type(e).__name__}: {e}")
             return
         try:
             if verb in ("move", "plan", "movej", "planj"):
@@ -821,6 +1213,12 @@ def agent(acq: dict) -> int:
                     r = st["cj"].movej([float(v) for v in args[:6]], float(args[6]),
                                        plan_only=verb == "planj", motion=motion)
                 reply(cid, verb, r.pop("ok"), r.pop("msg") + st["cj"].warning, **r)
+            elif verb == "record":
+                if st["cj"] is None:
+                    st["cj"] = CartesianJog(rpc, acq)
+                r = record_states(st["cj"], int(args[0]) if args else 1,
+                                  float(args[1]) if len(args) > 1 else 0.1)
+                reply(cid, verb, r.pop("ok"), r.pop("msg"), **r)
             elif verb in ROBOT_ACTIONS:
                 codes = _do_action(rpc, verb, args)
                 ok = all(c == 0 for c in codes)
@@ -846,7 +1244,8 @@ def agent(acq: dict) -> int:
                     out({"type": "status", "connected": False, "ip": ip, "msg": why})
                 while not cmds.empty():
                     cid, parts = cmds.get_nowait()
-                    reply(cid, parts[0], False, f"robot not connected ({why})")
+                    if cid:
+                        reply(cid, parts[0], False, f"robot not connected ({why})")
                 time.sleep(0.1)
                 continue
         try:
@@ -860,6 +1259,8 @@ def agent(acq: dict) -> int:
             try:
                 t0 = time.time()
                 s_ = _status(st["rpc"])
+                s_["probe_frame"] = st["cj"].T_tip is not None if st["cj"] else None
+                st["last_status"] = s_
                 out(dict(s_, type="status", connected=True, ip=ip,
                          rtt_ms=round((time.time() - t0) * 1000, 1)))
             except Exception as e:

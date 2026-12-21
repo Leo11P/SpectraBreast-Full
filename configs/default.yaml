@@ -60,7 +60,7 @@
 
 # Sample being processed. Drives every auto-derived path — spell it exactly as
 # the folder names under DATA/.
-sample_name: "T3_P1_R2"
+sample_name: "T2_P2_R1"
 
 # Roots that drive default path resolution. Relative (from cwd) or absolute.
 data_root:    "DATA"
@@ -118,6 +118,13 @@ simba:                               # GPU workstation on the cell switch (succe
     - "validation/registration/*"
     - "validation/timing/*"
     - "vision/rerun/*.rrd"
+    - "vision/surface_mesh.ply"                  # height-field mesh (~120 MB)
+    - "vision/camera_poses_output_frame.npy"     # cameras and frames:
+    - "vision/intrinsics_original_frame.npy"
+    - "vision/intrinsics_network_frame.npy"
+    - "vision/sim3_to_output_frame.npy"
+    - "vision/aruco_markers_3d.json"
+    - "vision/undistortion.json"
 
 
 # =============================================================================
@@ -193,7 +200,7 @@ acquisition:
     ip: "192.168.58.2"
     tool: 0            # 0 = flangia nuda (la hand-eye e' riferita alla flangia)
     user: 0
-    vel: 50           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
+    vel: 60           # velocita' movimenti di raggiungimento (%) — TIENILA BASSA
     dwell_s: 1.0       # sosta PRIMA DELLO SCATTO, solo DOPO che il servo ha
                        # confermato la posa centrata (riduce il motion blur)
     pointing_gate_deg: 15   # se alla 1a posa l'asse ottico e' oltre X deg dal
@@ -335,7 +342,14 @@ acquisition:
 
   collision:
     enable: true
-    floor_margin_mm: 5
+    floor_margin_mm: 5         # acquisition (planned poses + paths), base frame z
+    # Robot tab (spectra/hw.py CartesianJog): lowest z any link or the end
+    # effector may reach, robot base frame (z = 0: the robot's mounting plane)
+    jog_floor_mm: 120          # keyboard steps + moves to saved poses
+    # controller continuous jog only (it brings the probe tip onto the sample):
+    # the cassette lies at z ~ 6.5 mm (marker plane z 21.7 mm in the base on
+    # 18-12 - 15.2 mm marker plane above the cassette bottom in its CAD) + 5 mm
+    controller_floor_mm: 12
     sample_tol_mm: [30, 30, 20]
     path_samples: 12
     validate_tol_mm: 5.0

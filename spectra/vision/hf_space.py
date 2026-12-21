@@ -248,13 +248,17 @@ def align_to_robot(sc: SpaceScene, T_base_cam: np.ndarray) -> dict:
 
 # ------------------------------------------------------------------ Rerun
 CELL_ENTITY = "world/scan/hf_space"
+#: every scan source placed in the cell: a new one blanks the others (static
+#: data cannot be cleared, it is overwritten with an empty cloud)
+CELL_SCAN_ENTITIES = ("world/scan/hf_space", "world/scan/vision")
 CELL_MAX_POINTS = 500_000
 
 
-def log_to_cell(sc: SpaceScene, title: str, log=print) -> bool:
+def log_to_cell(sc: SpaceScene, title: str, log=print, *, entity: str = CELL_ENTITY,
+                label: str = "HF Space") -> bool:
     """The robot-aligned point cloud into the CELL recording (the live robot
     view), in the robot base frame: it appears next to the arm. Static and
-    replaced by the next result; hide it from Rerun's entity list."""
+    replaced by the next result (of any source); hide it from Rerun's entity list."""
     import rerun as rr
     from ..acquisition import rerun_hub as hub
     if not hub.viewer_running():
@@ -265,32 +269,39 @@ def log_to_cell(sc: SpaceScene, title: str, log=print) -> bool:
         pts, cols = pts[idx], (cols[idx] if cols is not None else None)
     rec = rr.RecordingStream(hub.APP_ID, recording_id=hub.RECORDING_ID, send_properties=False)
     rec.connect_grpc(hub.proxy_url())
-    rec.log(CELL_ENTITY, rr.CoordinateFrame("base_link"),
+    for other in CELL_SCAN_ENTITIES:
+        if other != entity:
+            rec.log(other, rr.Points3D(np.zeros((0, 3), np.float32)), static=True)
+    rec.log(entity, rr.CoordinateFrame("base_link"),
             rr.Points3D(pts, colors=cols, radii=0.0012), static=True)
     # only the robot + the cloud: the old acquisition targets / target box go,
     # and the layout leaves out the live 3D ArUco squares (re-drawn every frame).
     # "Cell layout" in the TUI (or the next acquisition) brings them back.
     rec.log("world/acq", rr.Clear(recursive=True))
     rec.send_blueprint(hub.cell_blueprint(scan=True), make_active=True, make_default=False)
-    rec.log("status", rr.TextLog(f"HF Space point cloud of {title} placed in the cell "
+    rec.log("status", rr.TextLog(f"{label} point cloud of {title} placed in the cell "
                                  f"({len(pts):,} points, robot base frame)"))
     rec.flush()
     rec.disconnect()
-    log(f"point cloud also placed in the robot view ({len(pts):,} points, entity /{CELL_ENTITY})")
+    log(f"point cloud also placed in the robot view ({len(pts):,} points, entity /{entity})")
     return True
 
 
 def log_rerun(sc: SpaceScene, image_paths: list[Path], K: np.ndarray | None, rrd: Path,
               *, robot: np.ndarray | None = None, title: str = "", live: bool = True,
-              image_scale: float = 0.5) -> None:
-    """Logs to a new recording in the shared viewer (if ``live``) and to ``rrd``."""
+              image_scale: float = 0.5, app: str | None = None, label: str = "HF Space",
+              metric: bool | None = None) -> None:
+    """Logs to a new recording in the shared viewer (if ``live``) and to ``rrd``.
+    ``K``: one 3x3 for every view, or one per view [V, 3, 3]. ``metric``: the
+    scene is in metres with Z up (default: when aligned to the ``robot``)."""
     import cv2
     import rerun as rr
 
-    rec_id = f"space-{title or rrd.parent.name}-{time.strftime('%H%M%S')}"
+    slug = "".join(c if c.isalnum() else "-" for c in label.lower()).strip("-")
+    rec_id = f"{slug}-{title or rrd.parent.name}-{time.strftime('%H%M%S')}"
     from ..acquisition import rerun_hub as _names
-    rr.init(_names.APP_HF, recording_id=rec_id, spawn=False)
-    rr.send_recording_name(f"HF Space · {title or rrd.parent.parent.name} · {time.strftime('%d-%m %H:%M')}")
+    rr.init(app or _names.APP_HF, recording_id=rec_id, spawn=False)
+    rr.send_recording_name(f"{label} · {title or rrd.parent.parent.name} · {time.strftime('%d-%m %H:%M')}")
     sinks = [rr.FileSink(str(rrd))]
     if live:
         from ..acquisition import rerun_hub as hub
@@ -300,11 +311,11 @@ def log_rerun(sc: SpaceScene, image_paths: list[Path], K: np.ndarray | None, rrd
     rr.set_sinks(*sinks)
     try:  # its own layout: everything of this recording in one 3D view
         from ..acquisition import rerun_hub as _hub
-        rr.send_blueprint(_hub.results_blueprint(f"HF Space · {title or rrd.parent.name}"),
+        rr.send_blueprint(_hub.results_blueprint(f"{label} · {title or rrd.parent.name}"),
                           make_active=True)
     except Exception:
         pass
-    metric = robot is not None
+    metric = robot is not None if metric is None else metric
     # robot base: Z up; the Space's own frame: first camera, OpenGL axes (x right, y up, z back)
     rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP if metric else rr.ViewCoordinates.RUB,
            static=True)
@@ -320,8 +331,10 @@ def log_rerun(sc: SpaceScene, image_paths: list[Path], K: np.ndarray | None, rrd
         if img is None:
             continue
         h, w = img.shape[:2]
-        Ki = np.array(K, float) if K is not None else \
-            np.array([[0.9 * w, 0, w / 2], [0, 0.9 * w, h / 2], [0, 0, 1]])
+        if K is None:
+            Ki = np.array([[0.9 * w, 0, w / 2], [0, 0.9 * w, h / 2], [0, 0, 1]])
+        else:
+            Ki = np.array(K[i] if np.ndim(K) == 3 else K, float)
         if image_scale != 1.0:
             img = cv2.resize(img, None, fx=image_scale, fy=image_scale, interpolation=cv2.INTER_AREA)
             Ki = Ki.copy()
