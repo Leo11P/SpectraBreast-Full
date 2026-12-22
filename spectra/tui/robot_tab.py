@@ -26,7 +26,7 @@ from .widgets import card
 REPO = Path(__file__).resolve().parents[2]
 POSES = REPO / "DATA" / "poses.json"
 IK_STEPS = [(0.5, 0.2), (1, 0.5), (2, 1), (5, 2), (10, 5), (20, 10)]     # (mm, deg)
-IK_FRAMES = ("camera", "probe", "tool", "base")
+IK_FRAMES = ("view", "camera", "probe", "tool", "base")
 #: the probe frame needs the CALIBRATED tip (spectra calibrate → tcp.json)
 PROBE_TCP = REPO / "DATA" / "probe_calibration" / "output" / "tcp.json"
 # controller: continuous jog speed per % of the pad's speed setting, at full stick
@@ -53,6 +53,99 @@ IK_MAP = {
     "yaw-":    {"cam": ("ry", "-"), "base": ("rz", "+")},
     "yaw+":    {"cam": ("ry", "+"), "base": ("rz", "-")},
 }
+# --------------------------------------------------------------- view frame
+# "view": translations as you SEE them from where you stand (left / front /
+# right of the robot, or looking down from the top):
+#   left stick / d-pad / arrows   in the base plane: → = to your right, ↑ = away
+#                                 from you (top view: toward the top of the screen)
+#   R1 / R2, keys R / F           up / down along base Z
+#   right stick, I K J L (A D)    pitch / yaw (roll) about the tool tip, tool axes
+#   L1 / L2, W / S                insertion along the tip axis (+Z, body -> tip)
+# (agent frames base@PIVOT for the translations, PIVOT for the rest). Which
+# side of the robot "front" is = VIEW_TURN quarter turns (b key, saved).
+# Turn 0 = this cell: you face the robot from the side of the validation
+# targets (base -Y, TargetsHome y ≈ -580 mm), base +X on your right.
+VIEWS = ("left", "front", "right", "top")
+VIEW_FILE = REPO / "DATA" / "jog_views.json"       # {"view": ..., "turn": 0..3}
+_UP = (0, 0, 1)
+#: turn 0: "front" = you stand on the base -Y side, looking toward +Y; left /
+#: right = your left / right from there (base -X / +X side)
+_LOOK = {"front": (0, 1, 0), "left": (1, 0, 0), "right": (-1, 0, 0)}
+#: height floor set from the Robot tab (spectra/hw.py FLOOR_RANGE_MM); asks below WARN
+FLOOR_MIN_MM, FLOOR_MAX_MM, FLOOR_WARN_MM = -50.0, 800.0, 10.0
+#: global speed from the controller / pad keys: above this, the Robot tab asks
+PAD_GSPEED_MAX = 30
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _turned(v, turn: int):
+    for _ in range(turn % 4):                      # 90° counter-clockwise seen from above
+        v = (-v[1], v[0], v[2])
+    return v
+
+
+def view_axes(view: str, turn: int = 0) -> dict:
+    """Base unit vectors of your right / up / away (into the scene) for a view."""
+    if view == "top":
+        right, up, away = _cross(_LOOK["front"], _UP), _LOOK["front"], (0, 0, -1)
+    else:
+        away = _LOOK[view]
+        right, up = _cross(away, _UP), _UP
+    return {k: _turned(v, turn) for k, v in (("right", right), ("up", up), ("away", away))}
+
+
+def _ax(v, neg=False) -> tuple[str, str]:
+    i = next(i for i, c in enumerate(v) if c)
+    return "xyz"[i], "+" if (v[i] > 0) != neg else "-"
+
+
+def view_map(view: str, turn: int = 0) -> dict:
+    """Translation action -> (base axis, sign) in a view: left / right / up / down
+    in the base plane as you see it (up = away from you; top view: toward the
+    top of the screen), rise / sink along base Z."""
+    a = view_axes(view, turn)
+    plane = {"right": a["right"], "away": a["up"] if view == "top" else a["away"]}
+    m = {}
+    for act, (vec, neg) in {"right": ("right", False), "left": ("right", True),
+                            "up": ("away", False), "down": ("away", True)}.items():
+        m[act] = _ax(plane[vec], neg)
+    m["rise"], m["sink"] = ("z", "+"), ("z", "-")
+    return m
+
+
+#: controller raw actions (spectra/gamepad.py) -> jog actions, per frame kind
+PAD_VIEW = {"r1": "rise", "r2": "sink", "dp-up": "up", "dp-down": "down",
+            "dp-left": "left", "dp-right": "right"}
+PAD_OTHER = {"r1": "roll-", "r2": "roll+", "dp-up": None, "dp-down": None,
+             "dp-left": None, "dp-right": None}
+
+
+def view_where(turn: int) -> str:
+    """Which side of the base "front" stands on, e.g. '+X'."""
+    axis, sign = _ax(view_axes("front", turn)["away"], neg=True)
+    return f"{sign}{axis.upper()}"
+
+
+def load_view() -> tuple[str, int]:
+    try:
+        d = json.loads(VIEW_FILE.read_text(encoding="utf-8"))
+        v = d.get("view") if d.get("view") in VIEWS else "front"
+        return v, int(d.get("turn", 0)) % 4
+    except (OSError, ValueError, TypeError):
+        return "front", 0
+
+
+def save_view(view: str, turn: int) -> None:
+    try:
+        VIEW_FILE.parent.mkdir(parents=True, exist_ok=True)
+        VIEW_FILE.write_text(json.dumps({"view": view, "turn": turn % 4}), encoding="utf-8")
+    except OSError:
+        pass
+
+
 PAD = [
     [("up", "↑ up"), ("down", "↓ down"), ("left", "← left"), ("right", "→ right")],
     [("forward", "W forward"), ("back", "S back"), ("roll-", "A roll −"), ("roll+", "D roll +")],
@@ -90,17 +183,24 @@ class JogPad(Vertical, can_focus=True):
         Binding("left", "ik('left')", "Left", show=False),
         Binding("right", "ik('right')", "Right", show=False),
         Binding("w", "ik('forward')", "Fwd"), Binding("s", "ik('back')", "Back"),
+        Binding("r", "ik('rise')", "Rise", show=False),
+        Binding("f", "ik('sink')", "Sink", show=False),
         Binding("a", "ik('roll-')", "Roll−", show=False), Binding("d", "ik('roll+')", "Roll+", show=False),
         Binding("i", "ik('pitch+')", "Pitch↑", show=False), Binding("k", "ik('pitch-')", "Pitch↓", show=False),
         Binding("j", "ik('yaw-')", "Yaw←", show=False), Binding("l", "ik('yaw+')", "Yaw→", show=False),
         Binding("t", "frame", "Frame"), Binding("left_square_bracket", "step(-1)", "Step−"),
         Binding("right_square_bracket", "step(1)", "Step+"), Binding("comma", "vel(-5)", "Speed−"),
         Binding("full_stop", "vel(5)", "Speed+"), Binding("space", "stop", "STOP", priority=True),
+        Binding("v", "view", "View"), Binding("b", "turn", "Turn views", show=False),
+        Binding("minus", "gspeed(-5)", "Global−", show=False),
+        Binding("equals_sign,plus", "gspeed(5)", "Global+", show=False),
     ]
 
     def __init__(self, **kw):
         super().__init__(**kw)
         self.frame, self.step_i, self.vel = "camera", 3, 10
+        self.view, self.turn = load_view()
+        self._drag_t = 0.0
         self.pending = False
         self.last, self.last_ok = "", True
         # PS4 / game controller (spectra/gamepad.py): nothing moves until armed
@@ -112,10 +212,15 @@ class JogPad(Vertical, can_focus=True):
         self._pad_latch: str | None = None     # refused / failed: wait for a release
         self._pad_task: asyncio.Task | None = None
         self._vel_on = False                   # the agent's continuous jog is running
+        # probe tip calibration in jog mode (app._cmd_pad_jog): □ saves a pose,
+        # ○ twice ends the session; the cadtip frame (CAD tip) is offered
+        self.probe_cal = False
+        self._next_t = 0.0
 
     def compose(self) -> ComposeResult:
         yield Static("", id="jogbanner")
         yield Static("", id="joginfo")
+        yield Static("", id="viewinfo")
         yield Static("", id="padinfo")
         for row in PAD:
             with Horizontal(classes="padrow"):
@@ -126,12 +231,22 @@ class JogPad(Vertical, can_focus=True):
             yield Button("frame  t", id="pad-frame", variant="primary", compact=True)
             yield Button("step −  [", id="pad-stepm", compact=True)
             yield Button("step +  ]", id="pad-stepp", compact=True)
-        yield Static(f"[{MUTED}]↑↓←→ move · W S forward/back · A D roll · I K pitch · J L yaw · "
-                     "T frame · [ ] step · , . speed · space STOP[/]", classes="hint")
-        yield Static(f"[{MUTED}]🎮 OPTIONS arm · left stick fwd/back/left/right · right stick "
-                     "pitch/yaw · L1 R1 roll · L2 R2 down/up · ✕ STOP · △ frame · "
-                     "d-pad ←→ step ↑↓ speed · □ record touch · ○ next target · "
-                     "release = stop[/]", classes="hint")
+        with Horizontal(classes="padrow"):
+            for v in VIEWS:
+                yield Button(v, id=f"view-{v}", compact=True)
+            yield Button("turn 90°  b", id="view-turn", compact=True)
+            yield Button("global −  -", id="gspd-m", compact=True)
+            yield Button("global +  =", id="gspd-p", compact=True)
+        yield Static(f"[{MUTED}]↑↓←→ move (view: base plane) · R F base up/down · "
+                     "W S insertion fwd/back · A D roll · I K pitch · J L yaw · "
+                     "T frame · V view · B turn the views · [ ] step · , . jog speed · "
+                     "- = global speed · space STOP[/]", classes="hint")
+        yield Static(f"[{MUTED}]🎮 OPTIONS arm · L1 L2 insertion fwd/back · right stick pitch/yaw · view: left "
+                     "stick + d-pad base plane, R1 R2 base up/down · other frames: left stick "
+                     "up/down/left/right, R1 R2 roll · SHARE view · "
+                     "touchpad ×2 drag ON, ×1 OFF · L3 R3 global speed −/+ · ✕ STOP · △ frame · "
+                     "d-pad ←→ step ↑↓ jog speed (not in view) · "
+                     "□ record · ○ next · release = stop[/]", classes="hint")
 
     def on_mount(self) -> None:
         self.refresh_info()
@@ -157,16 +272,150 @@ class JogPad(Vertical, can_focus=True):
         mm, deg = IK_STEPS[self.step_i]
         if self.frame == "probe" and not probe_available():
             self.frame = "camera"
-        axes = ("x right · y down · z optical axis" if self.frame == "camera" else
+        if self.frame == "cadtip" and not self.probe_cal:
+            self.frame = "camera"
+        axes = (f"as seen from the [b]{self.view}[/b] · rotations pivot on "
+                f"{self._pivot()}" if self.frame == "view" else
+                "x right · y down · z optical axis" if self.frame == "camera" else
                 "probe tip axes · rotations pivot on the tip" if self.frame == "probe" else
+                f"[{WARN}]CAD tip (not measured)[/] · rotations pivot on it"
+                if self.frame == "cadtip" else
                 "flange axes (tool 0)" if self.frame == "tool" else
                 "up/down Z · left/right Y · fwd/back X")
         state = (f"[{WARN}]● moving…[/]" if self.pending else "")
         last = f"[{OK if self.last_ok else ERR}]{self.last}[/]" if self.last else ""
         self.query_one("#joginfo", Static).update(
             f"frame [b reverse] {self.frame} [/] [{MUTED}]{axes}[/]\n"
-            f"step [b]{mm:g} mm / {deg:g}°[/]   speed [b]{self.vel} %[/]   {state}\n{last}")
+            f"step [b]{mm:g} mm / {deg:g}°[/]   jog speed [b]{self.vel} %[/]   "
+            f"global [b]{self._gspeed_txt()}[/]   {state}\n{last}")
+        self.refresh_view()
         self.refresh_pad()
+
+    # ---------------------------------------------------------- global speed
+    def _gspeed(self):
+        sp = (self.app.robot.status or {}).get("speed")
+        return sp if isinstance(sp, (int, float)) else None
+
+    def _gspeed_txt(self) -> str:
+        sp = self._gspeed()
+        return "?" if sp is None else f"{sp:g} %"
+
+    def action_gspeed(self, d: int) -> None:
+        """Robot global speed override ± d % (scales the stepped jogs, Go to and
+        the acquisition). Up to PAD_GSPEED_MAX here; higher only from the Robot
+        tab, which asks first."""
+        cur = self._gspeed()
+        if cur is None:
+            self.app.notify("Global speed unknown: robot not connected.", severity="warning")
+            return
+        v = max(1, min(PAD_GSPEED_MAX, int(cur) + d))
+        if d > 0 and int(cur) >= PAD_GSPEED_MAX:
+            self.app.notify(f"Global speed above {PAD_GSPEED_MAX} %: set it in the Global "
+                            "speed card (it asks first).", severity="warning", timeout=4)
+            return
+        if v == int(cur):
+            return
+        self.app.notify(f"global speed {v} %", timeout=2)
+        self.app.robot_cmd(f"speed {v}")
+
+    # ------------------------------------------------------------ view frame
+    def _pivot(self) -> str:
+        """Origin of the view frame's rotations: the calibrated probe tip, the
+        CAD tip during the probe calibration, else the camera (flange if none)."""
+        if probe_available():
+            return "probe"
+        return "cadtip" if self.probe_cal else "camera"
+
+    def _jog(self, action: str) -> tuple[str, str, str]:
+        """(agent frame, axis, sign) of a jog action in the current frame."""
+        if self.frame == "view":
+            if action in ("forward", "back"):    # insertion: along the tip axis
+                return self._pivot(), "z", "+" if action == "forward" else "-"
+            if action[:3] in ("pit", "yaw", "rol"):   # tool axes, about the tip
+                return (self._pivot(), *IK_MAP[action]["cam"])
+            return (f"base@{self._pivot()}", *view_map(self.view, self.turn)[action])
+        action = {"rise": "up", "sink": "down"}.get(action, action)
+        return (self.frame, *IK_MAP[action]["base" if self.frame == "base" else "cam"])
+
+    def _pad_action(self, raw: str | None) -> str | None:
+        """Controller action -> jog action in the current frame (None = nothing)."""
+        if raw is None:
+            return None
+        table = PAD_VIEW if self.frame == "view" else PAD_OTHER
+        return table[raw] if raw in table else raw
+
+    def _pad_reframe(self) -> None:
+        """The frame / view changed: a held input stops until it is released."""
+        act = self._pad_action(getattr(self, "_pad_raw", None))
+        self.pad_hold = (act, self.pad_hold[1] if act else 0.0)
+        self._pad_latch = act
+
+    def refresh_view(self) -> None:
+        for v in VIEWS:
+            b = self.query_one(f"#view-{v}", Button)
+            b.variant = "warning" if v == self.view and self.frame == "view" else \
+                "primary" if v == self.view else "default"
+        m = view_map(self.view, self.turn)
+        f = lambda a: "{1}{0}".format(*m[a]).upper()      # e.g. +Y
+        where = view_where(self.turn)
+        on = self.frame == "view"
+        self.query_one("#viewinfo", Static).update(
+            f"{'[b ' + WARN + ']' if on else '[' + MUTED + ']'}👁 view {self.view.upper()}[/]"
+            f"  left stick / d-pad → {f('right')} ↑ {f('up')} · R1 R2 ±Z · right stick "
+            f"tilt about the {self._pivot()} tip · L1 L2 insertion  "
+            f"[{MUTED}]front = you on the base {where} side"
+            f"{'' if on else ' · V / SHARE to use it'}[/]")
+
+    def action_view(self, view: str | None = None) -> None:
+        """Next view (or the given one); the jog frame becomes the view frame."""
+        if view is None:
+            view = self.view if self.frame != "view" else \
+                VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)]
+        changed = view != self.view or self.frame != "view"
+        self.view, self.frame = view, "view"
+        if changed:
+            self._pad_reframe()                  # a held stick stops: release, push again
+        save_view(self.view, self.turn)
+        m = view_map(self.view, self.turn)
+        self.app.notify(f"👁 view [b]{view.upper()}[/b]: stick → base "
+                        f"{m['right'][1]}{m['right'][0].upper()} · ↑ {m['up'][1]}"
+                        f"{m['up'][0].upper()} · R1 R2 ±Z · L1 L2 insertion", timeout=3)
+        self.refresh_info()
+
+    def action_turn(self) -> None:
+        """All views a quarter turn about Z: when stick → does not go to your right."""
+        self.turn = (self.turn + 1) % 4
+        self._pad_latch = self.pad_hold[0]
+        save_view(self.view, self.turn)
+        self.app.notify(f"views turned 90°: front = you on the base {view_where(self.turn)} "
+                        "side", timeout=4)
+        self.refresh_info()
+
+    def _pad_drag(self) -> None:
+        """Touchpad: drag mode OFF at once, ON with a second press within 2 s
+        (armed controller, sticks released)."""
+        st = self.app.robot.status or {}
+        if st.get("drag") or st.get("state") == "drag":
+            self._drag_t = 0.0
+            self.app.log_line("🎮 touchpad: drag mode OFF", WARN, "robot")
+            self.app.robot_cmd("drag-off")
+            return
+        if not self.pad_armed:
+            self.app.notify("Arm the controller (OPTIONS) to turn drag mode on.",
+                            severity="warning", timeout=3)
+            return
+        if self.pending or self.pad_hold[0]:
+            self.app.notify("Release the sticks first.", severity="warning", timeout=3)
+            return
+        now = time.time()
+        if now - self._drag_t > 2.0:
+            self._drag_t = now
+            self.app.notify("Touchpad again within 2 s: DRAG MODE ON (hold the arm).",
+                            severity="warning", timeout=2)
+            return
+        self._drag_t = 0.0
+        self.app.log_line("🎮 touchpad ×2: drag mode ON (arm free by hand)", WARN, "robot")
+        self.app.robot_cmd("drag-on", motion=True)
 
     # ------------------------------------------------------- game controller
     def refresh_pad(self) -> None:
@@ -211,22 +460,34 @@ class JogPad(Vertical, can_focus=True):
             if name == "stop":                 # always, armed or not
                 self._pad_latch = self.pad_hold[0]
                 self.action_stop()
+            elif name in ("record", "next") and self.probe_cal:
+                self._probe_cal_button(name)
             elif name in ("record", "next"):   # probe touches (nothing moves)
                 from .touch_card import TouchCard
                 tc = self.app.query_one(TouchCard)
                 tc.record() if name == "record" else tc.next_target()
             elif name == "arm":
                 self.set_pad_armed(not self.pad_armed)
+            elif name == "view":               # nothing moves: armed or not
+                self.action_view()
+            elif name == "drag":
+                self._pad_drag()
+            elif name in ("gspeed+", "gspeed-"):
+                self.action_gspeed(5 if name == "gspeed+" else -5)
             elif not self.pad_armed:
                 return
             elif name == "frame":
                 self.action_frame()
+            elif self.frame == "view" and name in ("step+", "step-", "speed+", "speed-"):
+                return                         # the d-pad moves the arm in the view frame
             elif name in ("step+", "step-"):
                 self.action_step(1 if name == "step+" else -1)
             elif name in ("speed+", "speed-"):
                 self.action_vel(5 if name == "speed+" else -5)
         elif t == "hold":
-            action, mag = d.get("action"), float(d.get("mag") or 0.0)
+            self._pad_raw = d.get("action")
+            action = self._pad_action(self._pad_raw)
+            mag = float(d.get("mag") or 0.0) if action else 0.0
             if action != self._pad_latch:
                 self._pad_latch = None
             self.pad_hold = (action, mag)
@@ -235,11 +496,48 @@ class JogPad(Vertical, can_focus=True):
                 self._pad_task = asyncio.get_running_loop().create_task(self._pad_loop())
             self.refresh_pad()
 
+    # ------------------------------------------- probe tip calibration (jog)
+    def probe_jog(self, on: bool) -> None:
+        """The probe calibration in jog mode started / ended (app.start_command)."""
+        self.probe_cal = bool(on)
+        if on:
+            if self.frame != "view":           # the view frame stays: it pivots on the tip
+                self.frame = "probe" if probe_available() else "cadtip"
+            self.app.notify(f"Probe calibration: jog frame [b]{self.frame}[/b] "
+                            "(rotations pivot on the tip). OPTIONS arms the controller, "
+                            "□ saves a pose, ○ twice ends.", timeout=8)
+        elif self.frame == "cadtip":
+            self.frame = "camera"
+        self.refresh_info()
+
+    def _probe_cal_button(self, name: str) -> None:
+        runner = self.app.runner
+        if not runner.busy:
+            return
+        if name == "record":
+            if self.pending or self.pad_hold[0]:
+                self.app.notify("Release the stick first: the pose is saved with the arm "
+                                "still.", severity="warning", timeout=3)
+                return
+            self.app.run_worker(runner.send("save"), group="probe-cal")
+            self.app.log_line("🎮 □ save the pose (probe calibration)", MUTED, "robot")
+            return
+        now = time.time()
+        if now - self._next_t > 2.0:           # ○ once: arm the end, ○ again: end
+            self._next_t = now
+            self.app.notify("○ again within 2 s ends this probe calibration session.",
+                            severity="warning", timeout=2)
+            return
+        self._next_t = 0.0
+        self.app.run_worker(runner.send("quit"), group="probe-cal")
+        self.app.log_line("🎮 ○○ end the probe calibration session", WARN, "robot")
+
     def _vel_cmd(self) -> str:
         action, mag = self.pad_hold
-        axis, sign = IK_MAP[action]["base" if self.frame == "base" else "cam"]
+        frame, axis, sign = self._jog(action)
         per = VEL_MM_S_PER_PCT if axis in ("x", "y", "z") else VEL_DEG_S_PER_PCT
-        return f"vel {self.frame} {axis} {sign} {self.vel * per * max(mag, 0.15):.2f}"
+        return (f"vel {frame} {axis} {sign} "
+                f"{self.vel * per * max(mag, 0.15):.2f}")
 
     async def _pad_loop(self) -> None:
         """Continuous jog while a motion is held: the agent streams ServoJ
@@ -305,13 +603,14 @@ class JogPad(Vertical, can_focus=True):
     async def action_ik(self, action: str) -> None:
         if self.pending:                     # key repeat while moving: dropped
             return
-        axis, sign = IK_MAP[action]["base" if self.frame == "base" else "cam"]
+        frame, axis, sign = self._jog(action)
         mm, deg = IK_STEPS[self.step_i]
         step = mm if axis in ("x", "y", "z") else deg
         self.pending = True
         self.refresh_info()
         try:
-            r = await self.app.robot_request(f"move {self.frame} {axis} {sign} {step:g} {self.vel}",
+            r = await self.app.robot_request(f"move {frame} {axis} {sign} "
+                                             f"{step:g} {self.vel}",
                                              motion=True, timeout=30)
         finally:
             self.pending = False
@@ -321,9 +620,13 @@ class JogPad(Vertical, can_focus=True):
 
     def action_frame(self) -> None:
         frames = [f for f in IK_FRAMES if f != "probe" or probe_available()]
+        if self.probe_cal:
+            frames.insert(1, "cadtip")
+
         cur = frames.index(self.frame) if self.frame in frames else -1
         self.frame = frames[(cur + 1) % len(frames)]
-        if not probe_available() and cur == 0 and not getattr(self, "_probe_hinted", False):
+        self._pad_reframe()
+        if not probe_available() and frames[cur] == "camera" and not getattr(self, "_probe_hinted", False):
             self._probe_hinted = True
             self.app.notify("Probe frame not offered: no probe tip calibration "
                             "(DATA/probe_calibration/output/tcp.json). Run the probe tip "
@@ -353,6 +656,12 @@ class JogPad(Vertical, can_focus=True):
             self.action_step(-1)
         elif bid == "pad-stepp":
             self.action_step(1)
+        elif bid == "view-turn":
+            self.action_turn()
+        elif bid in ("gspd-m", "gspd-p"):
+            self.action_gspeed(5 if bid == "gspd-p" else -5)
+        elif bid.startswith("view-"):
+            self.action_view(bid[5:])
         elif ev.button.name in IK_MAP:
             await self.action_ik(ev.button.name)
         self.focus()
@@ -385,6 +694,23 @@ class RobotTab(Horizontal):
                     yield Label(f"[{MUTED}]presets[/]")
                     for v in (5, 10, 25, 50, 100):
                         yield Button(f"{v}%", id=f"spd-{v}", compact=True)
+            with card(Vertical(), "Height floor", "lowest z of any link / the tool, base frame"):
+                with Horizontal(classes="row"):
+                    yield Label("steps / Go to", classes="mv-lab")
+                    yield Input("", id="floor-jog", compact=True, restrict=r"-?[0-9.]*",
+                                tooltip="acquisition.collision.jog_floor_mm: keyboard steps, "
+                                        "Go to a saved pose (mm above the robot base plane)")
+                    yield Label("controller", classes="mv-lab")
+                    yield Input("", id="floor-pad", compact=True, restrict=r"-?[0-9.]*",
+                                tooltip="acquisition.collision.controller_floor_mm: the "
+                                        "controller's continuous jog (probe onto the sample)")
+                    yield Label("mm", classes="mv-lab")
+                    yield Button("Apply", id="floor-apply", variant="warning", compact=True,
+                                 tooltip="sets both floors in the robot agent now (until it "
+                                         "restarts)")
+                    yield Button("Save", id="floor-save", compact=True,
+                                 tooltip="writes both to configs/default.yaml (shows the diff)")
+                yield Static("", id="floor-state")
             with card(Vertical(), "Joint jog", "one step at 10 %, then stops"):
                 with Horizontal(classes="row"):
                     yield Select([("joint", "joint"), ("base", "base"), ("tool", "tool")],
@@ -434,6 +760,7 @@ class RobotTab(Horizontal):
     def on_mount(self) -> None:
         self.refresh_poses()
         self.sync_motion()
+        self.sync_floor()
         self.show_status({"connected": False, "msg": "waiting for the robot agent…"})
 
     # ----------------------------------------------------------- status
@@ -469,6 +796,9 @@ class RobotTab(Horizontal):
         w.update("\n".join((l1, l2, l3, l4)))
         self.query_one("#speedval", Static).update(
             f"{sp:g} %" if isinstance(sp, (int, float)) else "?")
+        if sp != getattr(self, "_last_sp", None):     # the jog pad shows it too
+            self._last_sp = sp
+            self.query_one(JogPad).refresh_info()
 
     def set_blocked(self, reason: str) -> None:
         """Greys out what needs a connected robot (motion also while a command
@@ -527,6 +857,12 @@ class RobotTab(Horizontal):
             else:
                 v = int(bid[4:])
             self.set_speed(v)
+        elif bid == "floor-apply":
+            ev.stop()
+            self.apply_floor()
+        elif bid == "floor-save":
+            ev.stop()
+            self.save_floor()
         elif bid in ("jog-minus", "jog-plus"):
             ev.stop()
             self._jog("+" if bid == "jog-plus" else "-")
@@ -564,6 +900,72 @@ class RobotTab(Horizontal):
                              yes=f"Set {v} %")
         else:
             self.app.robot_cmd(f"speed {v}")
+
+    # ------------------------------------------------------- height floor
+    def _cfg_floor(self) -> tuple[float, float]:
+        cc = ((self.app.raw.get("acquisition") or {}).get("collision") or {})
+        jog = float(cc.get("jog_floor_mm", 120.0))
+        return jog, float(cc.get("controller_floor_mm", jog))
+
+    def sync_floor(self, live: tuple[float, float] | None = None) -> None:
+        """Fields from the config (or from the agent's answer)."""
+        jog, pad = live or self._cfg_floor()
+        self.query_one("#floor-jog", Input).value = f"{jog:g}"
+        self.query_one("#floor-pad", Input).value = f"{pad:g}"
+        cj, cp = self._cfg_floor()
+        src = (f"[{WARN}]live in the agent, not saved (config {cj:g} / {cp:g} mm)[/]"
+               if live and (jog, pad) != (cj, cp) else f"[{MUTED}]as in the config[/]")
+        self.query_one("#floor-state", Static).update(src)
+
+    def _floor_fields(self) -> tuple[float, float] | None:
+        try:
+            jog = float(self.query_one("#floor-jog", Input).value)
+            pad = float(self.query_one("#floor-pad", Input).value)
+        except ValueError:
+            self.app.notify("Height floor: two numbers in mm.", severity="error")
+            return None
+        if not all(FLOOR_MIN_MM <= v <= FLOOR_MAX_MM for v in (jog, pad)):
+            self.app.notify(f"Height floor: between {FLOOR_MIN_MM:g} and {FLOOR_MAX_MM:g} mm.",
+                            severity="error")
+            return None
+        return jog, pad
+
+    def apply_floor(self) -> None:
+        v = self._floor_fields()
+        if v is None:
+            return
+
+        async def go():
+            r = await self.app.robot_request(f"floor {v[0]:g} {v[1]:g}", timeout=30)
+            if r and r.get("ok"):
+                self.sync_floor((float(r["jog_floor_mm"]), float(r["controller_floor_mm"])))
+
+        low = min(v)
+        if low < FLOOR_WARN_MM:
+            self.app.confirm(f"Height floor {low:g} mm: links and the tool may then go down "
+                             f"to {low:g} mm above the robot's mounting plane — the table and "
+                             "the sample are no longer protected by the height check. Sure?",
+                             lambda: self.app.run_worker(go(), group="robot"),
+                             yes="Apply", kind="danger")
+        else:
+            self.app.run_worker(go(), group="robot")
+
+    def save_floor(self) -> None:
+        v = self._floor_fields()
+        if v is None:
+            return
+        from . import config_io
+        config_io.save_changes(
+            self.app, {"acquisition.collision.jog_floor_mm": v[0],
+                       "acquisition.collision.controller_floor_mm": v[1]},
+            title="Save the height floor",
+            intro="Saved for the next start of the robot agent; [b]Apply[/b] sets it now.",
+            on_saved=lambda: self.sync_floor(v))
+
+    @on(Input.Submitted, "#floor-jog, #floor-pad")
+    def _floor_enter(self, ev: Input.Submitted) -> None:
+        ev.stop()
+        self.apply_floor()
 
     @on(Input.Submitted, "#spd-in")
     def _spd(self, ev: Input.Submitted) -> None:

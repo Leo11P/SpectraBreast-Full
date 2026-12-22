@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import socket
 import sys
@@ -496,9 +497,11 @@ class CartesianJog:
         # the mounted end effector (probe, camera body...) in the collision check,
         # as in the acquisition; the probe tip frame only from its calibration
         self.T_tip, ee_note = probe_tip_T(acq), ""
+        self.ee_spec, self._T_cadtip = None, False      # cadtip: computed on first use
         try:
             import end_effector as ee
             spec = ee.resolve(acq, (acq.get("camera") or {}).get("type"), str(REPO / "DATA"))
+            self.ee_spec = spec
             ee.apply_to_collision_module(col, spec)
         except (Exception, SystemExit) as e:
             ee_note = f" (end effector not in the collision check: {e})"
@@ -530,7 +533,33 @@ class CartesianJog:
             return self.T_cam if self.T_cam is not None else np.eye(4)
         if frame == "probe":
             return self.T_tip
+        if frame == "cadtip":
+            return self.cadtip_T()
         return None
+
+    def cadtip_T(self):
+        """4x4 (mm) in the flange of the pivot of the flat face in the conical seat,
+        from Probe.stl (NOT measured): the face centre moved back along the axis
+        by r*tan(alpha) (calibration.probe, see spectra/calibration/probe.py).
+        For jogging DURING the probe tip calibration, before tcp.json exists.
+        None without a probe / when the STL tip cannot be computed."""
+        if self._T_cadtip is False:
+            np = self.np
+            T = None
+            try:
+                import end_effector as ee
+                Tm = ee.stl_tip_T_m(self.ee_spec)
+                if Tm is not None:
+                    T = np.array(Tm, float)
+                    T[:3, 3] *= 1000.0
+                    pc = _probe_cal_cfg()
+                    back = float(pc.get("tip_radius_mm") or 0.0) * math.tan(
+                        math.radians(float(pc.get("cone_half_angle_deg") or 45.0)))
+                    T[:3, 3] -= back * T[:3, 2]          # +Z: body -> tip
+            except (Exception, SystemExit):
+                T = None
+            self._T_cadtip = T
+        return self._T_cadtip
 
     # queued, blended steps: a held key gives one continuous motion
     _goal = None                              # (T flange mm, q deg, time) of the last MoveL sent
@@ -624,10 +653,21 @@ class CartesianJog:
             Tn[:3, :3] = D[:3, :3] @ T[:3, :3]
         elif frame == "tool":
             Tn = T @ D
-        elif frame in ("camera", "probe"):     # axes of that frame, about its origin
+        elif frame.startswith("base@"):        # base axes, about the pivot (probe tip...)
+            pivot = frame[5:]
+            Tc = self.frame_in_flange(pivot) if pivot in PIVOTS else None
+            if Tc is None:
+                return {"ok": False, "msg": PROBE_MISSING if pivot == "probe" else
+                        CADTIP_MISSING if pivot == "cadtip" else f"unknown frame {frame!r}"}
+            p = (T @ Tc)[:3, 3]
+            R = D[:3, :3]
+            Tn = T.copy()
+            Tn[:3, :3] = R @ T[:3, :3]
+            Tn[:3, 3] = p + R @ (T[:3, 3] - p) + D[:3, 3]
+        elif frame in ("camera", "probe", "cadtip"):   # axes of that frame, about its origin
             Tc = self.frame_in_flange(frame)
             if Tc is None:
-                return {"ok": False, "msg": PROBE_MISSING}
+                return {"ok": False, "msg": PROBE_MISSING if frame == "probe" else CADTIP_MISSING}
             Tn = T @ Tc @ D @ np.linalg.inv(Tc)
         else:
             return {"ok": False, "msg": f"unknown frame {frame!r}"}
@@ -710,8 +750,24 @@ class CartesianJog:
                 + ("" if miss < 0.2 else " — NOT at the target") + f" · {smooth}"}
 
 
+#: jog frames with their own origin; "base@<one of these>" = base axes, rotations
+#: about that origin (the TUI's view frames: left / front / right / top)
+PIVOTS = ("tool", "camera", "probe", "cadtip")
+#: allowed range of the jog floors set live (verb floor), base z, mm
+FLOOR_RANGE_MM = (-50.0, 800.0)
 PROBE_MISSING = ("no probe tip calibration (DATA/probe_calibration/output/tcp.json): "
                  "run `spectra calibrate` (probe tip) first")
+CADTIP_MISSING = ("no CAD probe tip: the mount (acquisition.end_effector) has no probe, "
+                  "or Probe.stl could not be read")
+
+
+def _probe_cal_cfg(cfg_path=DEFAULT_CFG) -> dict:
+    """calibration.probe of the config (tip radius, seat half-angle)."""
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            return ((yaml.safe_load(f) or {}).get("calibration") or {}).get("probe") or {}
+    except Exception:
+        return {}
 
 
 def probe_tip_T(acq: dict):
@@ -802,11 +858,13 @@ class VelocityJog:
         if frame == "base":                   # base axes, about the flange point
             u, p_F = np.eye(3)[k % 3], T0[:3, 3]
         else:
-            Tf = self.cj.frame_in_flange(frame)
+            Tf = self.cj.frame_in_flange(frame.partition("@")[2] or frame)
             TF = T0.copy()
             TF[:3, 3] *= 1000.0                         # mm
             TF = TF @ Tf
             u, p_F = TF[:3, k % 3], TF[:3, 3] / 1000.0
+            if frame.startswith("base@"):               # base axes, about the pivot
+                u = np.eye(3)[k % 3]
         if k < 3:
             self.anchor = None
             out[:3] = u * s * min(speed, VJ_MAX_LIN)
@@ -833,10 +891,13 @@ class VelocityJog:
         if len(args) != 4 or args[1] not in AXES or args[2] not in "+-":
             return "vel FRAME AXIS SIGN SPEED"
         frame = args[0]
-        if frame not in ("base", "tool", "camera", "probe"):
+        pivot = frame[5:] if frame.startswith("base@") else frame
+        if frame != "base" and pivot not in PIVOTS:
             return f"unknown frame {frame!r}"
-        if frame == "probe" and self.cj.T_tip is None:
+        if pivot == "probe" and self.cj.T_tip is None:
             return PROBE_MISSING
+        if pivot == "cadtip" and self.cj.cadtip_T() is None:
+            return CADTIP_MISSING
         self.target = (frame, args[1], args[2], max(0.0, float(args[3])))
         return ""
 
@@ -1002,7 +1063,16 @@ def agent(acq: dict) -> int:
     lock = threading.Lock()
     cmds: "queue.Queue[tuple[str, list[str]]]" = queue.Queue()
     st = {"rpc": None, "rpc_stop": None, "cj": None, "quit": False, "vel_abort": False,
-          "last_status": {}}
+          "last_status": {}, "floor": None}
+
+    def new_cj(rpc):
+        """CartesianJog with the floors set from the TUI (verb floor) if any:
+        they outlive a reconnect, until the agent restarts (then the config)."""
+        cj = CartesianJog(rpc, acq)
+        if st["floor"] is not None:
+            cj.floor_mm, cj.pad_floor_mm = st["floor"]
+            cj.col.MIN_Z_MM = cj.floor_mm
+        return cj
 
     def out(d):
         line = "__JSON__" + json.dumps(d, default=str)
@@ -1088,7 +1158,7 @@ def agent(acq: dict) -> int:
         """Controller jog: with the controller floor (CartesianJog.pad_floor_mm),
         the strict one again afterwards, however the session ends."""
         if st["cj"] is None:
-            st["cj"] = CartesianJog(st["rpc"], acq)
+            st["cj"] = new_cj(st["rpc"])
         cj = st["cj"]
         cj.col.MIN_Z_MM = cj.pad_floor_mm
         try:
@@ -1104,7 +1174,7 @@ def agent(acq: dict) -> int:
             reply(cid, "vel", True, "not jogging")
             return
         if st["cj"] is None:
-            st["cj"] = CartesianJog(rpc, acq)
+            st["cj"] = new_cj(rpc)
         cj = st["cj"]
         t_wait = time.time() + 1.5                  # right after a jog the controller still
         while cj.moving() and time.time() < t_wait:  # reports motion for a moment
@@ -1195,7 +1265,7 @@ def agent(acq: dict) -> int:
         try:
             if verb in ("move", "plan", "movej", "planj"):
                 if st["cj"] is None:
-                    st["cj"] = CartesianJog(rpc, acq)
+                    st["cj"] = new_cj(rpc)
                 if verb in ("move", "plan"):
                     if len(args) != 5:
                         raise ValueError("move|plan FRAME AXIS SIGN STEP VEL")
@@ -1213,9 +1283,25 @@ def agent(acq: dict) -> int:
                     r = st["cj"].movej([float(v) for v in args[:6]], float(args[6]),
                                        plan_only=verb == "planj", motion=motion)
                 reply(cid, verb, r.pop("ok"), r.pop("msg") + st["cj"].warning, **r)
+            elif verb == "floor":              # floor [STEPS_MM [CONTROLLER_MM]]
+                if st["cj"] is None:
+                    st["cj"] = new_cj(rpc)
+                cj = st["cj"]
+                if args:
+                    jog = float(args[0])
+                    pad = float(args[1]) if len(args) > 1 else cj.pad_floor_mm
+                    if not all(FLOOR_RANGE_MM[0] <= v <= FLOOR_RANGE_MM[1] for v in (jog, pad)):
+                        raise ValueError(f"floor must be in [{FLOOR_RANGE_MM[0]:g}, "
+                                         f"{FLOOR_RANGE_MM[1]:g}] mm")
+                    st["floor"] = (jog, pad)
+                    cj.floor_mm, cj.pad_floor_mm = jog, pad
+                    cj.col.MIN_Z_MM = jog
+                reply(cid, verb, True, f"height floor: steps / Go to {cj.floor_mm:g} mm · "
+                      f"controller {cj.pad_floor_mm:g} mm", jog_floor_mm=cj.floor_mm,
+                      controller_floor_mm=cj.pad_floor_mm)
             elif verb == "record":
                 if st["cj"] is None:
-                    st["cj"] = CartesianJog(rpc, acq)
+                    st["cj"] = new_cj(rpc)
                 r = record_states(st["cj"], int(args[0]) if args else 1,
                                   float(args[1]) if len(args) > 1 else 0.1)
                 reply(cid, verb, r.pop("ok"), r.pop("msg"), **r)

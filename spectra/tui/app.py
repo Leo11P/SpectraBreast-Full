@@ -99,6 +99,9 @@ class SpectraTUI(App):
                      "mufasa": ("off", "", 0.0), "simba": ("off", "", 0.0, "", "")}
         self._starting = False
         self._cmd_owns_robot = False
+        #: the running command is the probe tip calibration in jog mode: it only
+        #: reads the poses, the controller / jog pad move the arm (□ saves a pose)
+        self._cmd_pad_jog = False
         self._cmd_has_camera = False
         self._stale: set[str] = set()
         self._history: list[tuple[str, Text]] = []
@@ -669,11 +672,14 @@ class SpectraTUI(App):
 
     def start_command(self, args: list[str], title: str, *, camera=False, owns_robot=False,
                       on_test=None, python_module: str = "spectra", logs_tab=False,
-                      on_done=None, argv: list[str] | None = None) -> bool:
+                      on_done=None, argv: list[str] | None = None, pad_jog=False) -> bool:
         if self._busy():
             return False
         self._starting = True
-        self._cmd_owns_robot = owns_robot
+        self._cmd_owns_robot = owns_robot and not pad_jog
+        self._cmd_pad_jog = pad_jog
+        if pad_jog:
+            self._pad_jog_changed(True)
         argv = argv or [sys.executable, "-m", python_module, *args]
         self.run_worker(self._exec(argv, title, camera, on_test, on_done), group="cmd")
         if logs_tab:
@@ -709,6 +715,9 @@ class SpectraTUI(App):
         finally:
             self._starting = False
             self._cmd_owns_robot = False
+            if self._cmd_pad_jog:
+                self._cmd_pad_jog = False
+                self._pad_jog_changed(False)
             if camera:
                 self._cmd_has_camera = False
                 r = await self.viewer.resume_camera()
@@ -811,7 +820,7 @@ class SpectraTUI(App):
             if pid == "acquire" and values.get("mode") == "run":
                 done = self._after_acquire(args)
             self.start_command(args, title, camera=camera, owns_robot=robot or camera,
-                               on_done=done)
+                               on_done=done, pad_jog=p.jog(values))
         text = p.confirm(values, ctx) if p.confirm else ""
         if text:
             self.confirm(text, go, yes="Start", title=p.title, kind="danger" if robot else "")
@@ -991,7 +1000,7 @@ class SpectraTUI(App):
     def robot_stop(self) -> None:
         """STOP: to the agent (own connection, immediate) AND a one-shot process
         as a backup, plus Ctrl-C to the running command."""
-        if self.runner.busy:
+        if self.runner.busy and not self._cmd_pad_jog:
             self.runner.interrupt()
             self.log_line("■ STOP: Ctrl-C sent to the running command", f"bold {ERR}", "cmd")
         self.run_worker(self._stop_all(), group="stop")
@@ -1043,7 +1052,17 @@ class SpectraTUI(App):
         if d.get("type") == "event":
             self.log_line(f"[robot] {d.get('msg')}", WARN, "robot")
 
+    def _pad_jog_changed(self, on: bool) -> None:
+        """The probe calibration in jog mode starts / ends: the jog pad offers
+        the tip frame (cadtip until tcp.json exists) and □ / ○ go to it."""
+        try:
+            from .robot_tab import JogPad
+            self.query_one(JogPad).probe_jog(on)
+        except Exception as e:
+            self.log_line(f"jog pad: {type(e).__name__}: {e}", ERR, "tui")
+
     def _gamepad_event(self, d: dict) -> None:
+
         """PS4 / game controller -> the Cartesian jog pad (Robot tab)."""
         try:
             from .robot_tab import JogPad

@@ -144,6 +144,7 @@ Button.sel { background: $primary 35%; text-style: bold; }
 #spd-in { width: 10; }
 #pose-name { width: 1fr; max-width: 24; }
 #mv-acc, #mv-jerk { width: 8; }
+#floor-jog, #floor-pad { width: 7; }
 .mv-lab { margin: 0 1; color: $text-muted; }
 #mv-row.changed .mv-lab { color: $warning; }
 #speedval { width: 9; content-align: center middle; text-style: bold; }
@@ -151,6 +152,7 @@ Button.sel { background: $primary 35%; text-style: bold; }
 #jogpad { height: auto; }
 #jogbanner { height: 1; background: $boost; color: $text-muted; padding: 0 1; }
 #jogbanner.active { background: $warning 40%; color: $text; text-style: bold; }
+#viewinfo { height: auto; padding: 0 1; }
 #padinfo { height: 1; padding: 0 1; }
 #padinfo.active { background: $warning 25%; }
 .padrow { height: 1; margin-top: 1; }

@@ -836,6 +836,10 @@ def calibrate_cmd(
     config: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", "-c", exists=True,
                                 readable=True, show_default=_CONFIG_SHOWN,
                                 help="Unified YAML (needs a `calibration:` section)."),
+    jog: bool = typer.Option(
+        False, "--jog",
+        help="probe: no drag mode; the arm is jogged from the TUI's controller "
+             "(□ saves a pose) and this command only records the poses."),
 ) -> None:
     """Camera calibration on the robot PC. Without MODALITY: calibration
     acquisition → intrinsics → hand-eye → validation acquisition → validation,
@@ -874,7 +878,10 @@ def calibrate_cmd(
     print("[bold]spectra calibrate[/bold] — " + " → ".join(
         m + (f" {s}" if s else "") for m, s in steps))
     try:
-        calibration.run(common.settings(cfg), steps)
+        settings = common.settings(cfg)
+        if jog:
+            settings["probe"]["jog"] = True
+        calibration.run(settings, steps)
     except SystemExit as exc:          # calibration modules report errors as SystemExit(msg)
         if exc.code not in (None, 0):
             print(f"[red]{escape(str(exc))}[/red]")

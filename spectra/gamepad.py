@@ -17,16 +17,29 @@ on macOS, Linux and Windows) and reports:
   {"type": "hold", "action": "forward" | ... | null, "mag": 0..1}
         the motion held now (the strongest input wins), on every change
   {"type": "button", "name": "arm" | "stop" | "frame" | "step+" | "step-"
-                             | "speed+" | "speed-" | "record" | "next"}   on press
+                             | "speed+" | "speed-" | "record" | "next"
+                             | "view" | "drag" | "gspeed+" | "gspeed-"}   on press
 
-Mapping (PS4 names):
-  left stick   ↑ ↓ forward / back       ← → left / right
+Mapping (PS4 names). Insertion forward / back (along the probe / tool axis)
+is ALWAYS on L1 / L2. View frame (TUI: where you look at the robot from):
+  left stick   in the base plane, as you see it (↑ = away from you, top view:
+               toward the top of the screen)
+  d-pad        the same, slow (NUDGE) — d-pad step / speed do not apply there
+  R1 / R2      up / down along base Z (R2 pressure = speed)
+  right stick  pitch / yaw about the tool tip, tool axes
+  L1 / L2      insertion forward / back (L2 pressure = speed)
+Other frames:
+  left stick   ↑ ↓ up / down            ← → left / right
   right stick  ↑ ↓ pitch ↑ / pitch ↓    ← → yaw ← / yaw →
-  L1 / R1      roll − / roll +          L2 / R2   down / up (pressure = speed)
+  L1 / L2      insertion forward / back (L2 pressure = speed)
+  R1 / R2      roll − / roll + (R2 pressure = speed)
   OPTIONS      arm / disarm the controller (nothing moves until armed)
+  SHARE        next view (left / front / right / top: the jog frame follows)
+  touchpad     drag mode: press twice to turn ON, once to turn OFF
   ✕ (cross)    STOP                     △ (triangle) next frame
   □ (square)   record a probe touch     ○ (circle)   next touch target
-  d-pad ← →    step − / +               d-pad ↑ ↓   speed + / −
+  d-pad ← →    step − / +               d-pad ↑ ↓   jog speed + / −  (not in view)
+  L3 / R3      global speed − / + 5 % (stick clicks; the controller stops at 30 %)
 
 stdin: "armed 1|0" (light bar + rumble feedback), "quit".
 """
@@ -46,16 +59,25 @@ POLL_S = 0.02
 
 # (SDL controller axis name, sign of the deflection) -> motion action of the jog pad
 STICKS = [
-    ("LEFTY", -1, "forward"), ("LEFTY", +1, "back"),
+    ("LEFTY", -1, "up"), ("LEFTY", +1, "down"),
     ("LEFTX", -1, "left"), ("LEFTX", +1, "right"),
     ("RIGHTY", -1, "pitch+"), ("RIGHTY", +1, "pitch-"),
     ("RIGHTX", -1, "yaw-"), ("RIGHTX", +1, "yaw+"),
 ]
-TRIGGERS = [("TRIGGERLEFT", "down"), ("TRIGGERRIGHT", "up")]
-SHOULDERS = [("LEFTSHOULDER", "roll-"), ("RIGHTSHOULDER", "roll+")]
+# r1 / r2 / dp-*: raw names, the TUI decides by frame (view frame: up / down along
+# base Z and a slow nudge in the base plane; other frames: roll, and nothing)
+TRIGGERS = [("TRIGGERLEFT", "back"), ("TRIGGERRIGHT", "r2")]
+SHOULDERS = [("LEFTSHOULDER", "forward"), ("RIGHTSHOULDER", "r1")]
+DPAD_HOLD = [("DPAD_UP", "dp-up"), ("DPAD_DOWN", "dp-down"),
+             ("DPAD_LEFT", "dp-left"), ("DPAD_RIGHT", "dp-right")]
+NUDGE = 0.3               # magnitude of a held d-pad arrow (fine positioning)
 BUTTONS = [("START", "arm"), ("A", "stop"), ("Y", "frame"), ("X", "record"), ("B", "next"),
            ("DPAD_LEFT", "step-"), ("DPAD_RIGHT", "step+"),
-           ("DPAD_UP", "speed+"), ("DPAD_DOWN", "speed-")]
+           ("DPAD_UP", "speed+"), ("DPAD_DOWN", "speed-"),
+           ("BACK", "view"), ("TOUCHPAD", "drag"),
+           ("LEFTSTICK", "gspeed-"), ("RIGHTSTICK", "gspeed+")]
+# no pygame constant for these (SDL_GameControllerButton values, SDL >= 2.0.14)
+RAW_BUTTONS = {"TOUCHPAD": 20}
 LED_ARMED, LED_IDLE = (255, 120, 0), (0, 60, 255)      # amber like the TUI's jog banner
 
 
@@ -80,6 +102,9 @@ def motion(axes: dict, buttons: dict) -> tuple[str | None, float]:
     for btn, action in SHOULDERS:
         if buttons.get(btn) and mag < 1.0:
             best, mag = action, 1.0
+    for btn, action in DPAD_HOLD:
+        if buttons.get(btn) and mag < NUDGE:
+            best, mag = action, NUDGE
     return best, round(mag, 2)
 
 
@@ -101,8 +126,10 @@ class Pad:
         self.name = ""
         self.axes_ids = {n: getattr(pygame, f"CONTROLLER_AXIS_{n}")
                          for n in {a for a, *_ in STICKS} | {a for a, _ in TRIGGERS}}
-        self.btn_ids = {n: getattr(pygame, f"CONTROLLER_BUTTON_{n}")
-                        for n in {b for b, _ in SHOULDERS} | {b for b, _ in BUTTONS}}
+        self.btn_ids = {n: getattr(pygame, f"CONTROLLER_BUTTON_{n}", RAW_BUTTONS.get(n))
+                        for n in {b for b, _ in SHOULDERS} | {b for b, _ in BUTTONS}
+                        | {b for b, _ in DPAD_HOLD}}
+        self.btn_ids = {n: i for n, i in self.btn_ids.items() if i is not None}
         self.prev_btn: dict[str, bool] = {}
         self.hold: tuple[str | None, float] = (None, 0.0)
         self.armed = False
@@ -157,12 +184,19 @@ class Pad:
             return
         try:
             axes = {n: self.ctl.get_axis(i) / 32767.0 for n, i in self.axes_ids.items()}
-            btn = {n: bool(self.ctl.get_button(i)) for n, i in self.btn_ids.items()}
+            btn = {}
+            for n, i in self.btn_ids.items():
+                try:
+                    btn[n] = bool(self.ctl.get_button(i))
+                except Exception:
+                    if n not in RAW_BUTTONS:     # a raw id this SDL / pad lacks: ignored
+                        raise
+                    btn[n] = False
         except Exception as e:
             self._lost(f"controller read failed: {e}")
             return
         for b, name in BUTTONS:                          # presses (edges)
-            if btn[b] and not self.prev_btn.get(b):
+            if btn.get(b) and not self.prev_btn.get(b):
                 self.out({"type": "button", "name": name})
         self.prev_btn = btn
         h = motion(axes, btn)
