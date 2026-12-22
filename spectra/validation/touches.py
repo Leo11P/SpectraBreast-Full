@@ -48,7 +48,8 @@ import numpy as np
 
 from .robot import TARGETS_JSON, TOUCHES_JSON
 
-N_TARGETS = 6                 # targets per sample when targets_base.json does not say
+N_TARGETS = 7                 # targets per sample when neither targets_base.json nor the
+                              # phantom STL says (the 5 phantoms T1-T5: 7 holes each)
 DEFAULT_SAMPLES = 1
 DEFAULT_PERIOD_S = 0.1
 STILL_TOL_DEG = 0.05          # joints spread over the N states above this = moved
@@ -132,13 +133,41 @@ def _jsonable(o):
     raise TypeError(type(o))
 
 
+_HOLES_CACHE: dict[tuple[str, float], int] = {}
+
+
+def phantom_n_targets(raw: dict, sample: str, data_root: Path) -> Optional[int]:
+    """Number of bersagli (blind holes) of the sample's phantom STL
+    (validation.cases, else validation.sample_pattern -> validation.phantoms),
+    for the touches done before targets_base.json exists. None if unknown."""
+    import re
+    try:
+        v = raw.get("validation") or {}
+        phantom = (v.get("cases") or {}).get(sample)
+        if not phantom:
+            m = re.match(v.get("sample_pattern")
+                         or r"^(?P<phantom>[^_]+)_(?P<pose>[^_]+)_(?P<rep>[^_]+)$", sample)
+            phantom = m.group("phantom") if m else None
+        ph = (v.get("phantoms") or {}).get(phantom) if phantom else None
+        stl = Path(data_root) / "validation" / str((ph or {}).get("stl") or "")
+        if not ph or not stl.is_file():
+            return None
+        key = (str(stl), stl.stat().st_mtime)
+        if key not in _HOLES_CACHE:
+            from .fixture import find_holes, load_mesh
+            _HOLES_CACHE[key] = len(find_holes(*load_mesh(stl)))
+        return _HOLES_CACHE[key] or None
+    except Exception:
+        return None
+
+
 # --------------------------------------------------------------- session ---
 class TouchSession:
     """The touches of one sample (and reconstruction model). Created / reopened
     by the TUI; every recorded touch is written at once."""
 
     def __init__(self, robot_dir: Path, *, sample: str, model: str, acq: dict,
-                 data_root: Path = REPO / "DATA", n_targets: int = N_TARGETS):
+                 data_root: Path = REPO / "DATA", n_targets: Optional[int] = None):
         self.dir = Path(robot_dir)
         self.raw = self.dir / RAW_DIR
         self.sample, self.model = sample, model
@@ -151,7 +180,7 @@ class TouchSession:
             self.targets = {int(t["id"]): t for t in self.targets_doc.get("targets") or []}
         else:
             self.targets = {}
-        self.ids = sorted(self.targets) or list(range(1, n_targets + 1))
+        self.ids = sorted(self.targets) or list(range(1, (n_targets or N_TARGETS) + 1))
         path = self.dir / TOUCHES_JSON
         self.doc = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
         if self.doc and self.doc.get("targets_sha256") not in (None, self.targets_sha):

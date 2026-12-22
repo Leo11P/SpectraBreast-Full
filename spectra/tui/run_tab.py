@@ -41,6 +41,8 @@ class Pipeline:
     build: Callable[[dict, dict], list[str]] = None      # (opts, ctx) -> args of `spectra`
     camera: Callable[[dict], bool] = lambda o: False     # needs the camera (handoff)
     robot: Callable[[dict], bool] = lambda o: False      # the arm moves / is owned
+    jog: Callable[[dict], bool] = lambda o: False        # owns the robot, but the jog pad /
+                                                         # controller may move it meanwhile
     where: str = "this PC"                               # this PC | compute | internet
     confirm: Callable[[dict, dict], str] | None = None   # text of a confirmation, or ""
 
@@ -140,9 +142,26 @@ def _probe_robot(o):
     return o["step"] in ("acquire", "full")
 
 
+def _probe_jog(o):
+    return _probe_robot(o) and o.get("arm") == "jog"
+
+
+def _probe_args(o, ctx):
+    return ["calibrate", "probe", o["step"]] + (["--jog"] if _probe_jog(o) else [])
+
+
 def _probe_confirm(o, c):
     if not _probe_robot(o):
         return ""
+    if _probe_jog(o):
+        return ("Probe calibration with the CONTROLLER: no drag mode, the arm stays "
+                "under the jog pad. The frame switches to the probe tip ([b]cadtip[/b] = "
+                "the tip of Probe.stl, NOT measured, until tcp.json exists): rotations "
+                "pivot on it, so check the tip stays seated and correct with small "
+                "translations.\n\nOPTIONS arms the controller · □ saves the pose (release "
+                "the stick first) · ○ twice ends the session (then the tip is solved) · "
+                "✕ STOP stops the arm only. ENTER / q in the OpenCV window still work. "
+                "Continue?")
     return ("Probe calibration puts the arm in DRAG mode (free to move by hand). Hold "
             "the arm.\n\nKeep the flat face of the probe in the conical seat and change "
             "the orientation; in the OpenCV window ENTER saves the pose, q / Esc ends "
@@ -205,13 +224,18 @@ PIPELINES: list[Pipeline] = [
                                              ("solve", "calibrate"), ("validate", "validate")),
                   "full")],
              _cal_args, camera=_cal_camera, robot=_cal_robot, confirm=_cal_confirm),
-    Pipeline("probe", "Probe tip calibration", "pivot the flat face in a conical seat (arm by hand) → TCP",
+    Pipeline("probe", "Probe tip calibration",
+             "pivot the flat face in a conical seat (by hand or controller) → TCP",
              [Opt("step", "step", "select", (("full — acquire poses + solve", "full"),
                                              ("acquire poses (one seat placement)", "acquire"),
                                              ("solve only (every session)", "calibrate")),
-                  "full", help="output: DATA/probe_calibration/output/tcp.json")],
-             lambda o, ctx: ["calibrate", "probe", o["step"]],
-             robot=_probe_robot, confirm=_probe_confirm),
+                  "full", help="output: DATA/probe_calibration/output/tcp.json"),
+              Opt("arm", "arm", "select", (("by hand — drag mode", "drag"),
+                                           ("controller — jog about the tip", "jog")), "drag",
+                  help="jog: the PS4 controller moves the arm (rotations pivot on the "
+                       "tip), □ saves a pose, ○ ○ ends")],
+             _probe_args, robot=_probe_robot, jog=_probe_jog, confirm=_probe_confirm),
+
     Pipeline("space", "Quick look · Hugging Face", "VGGT-Omega on the public Space",
              [], lambda o, ctx: ["space", "--yes", *(["--sample", ctx["sample"]]
                                                     if ctx.get("sample") else [])],

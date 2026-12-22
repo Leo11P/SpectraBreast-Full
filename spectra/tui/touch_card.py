@@ -80,9 +80,11 @@ class TouchCard(Vertical):
         else:
             try:
                 d = T.find_robot_dir(res, sample, model, date)
-                self.session = T.TouchSession(d, sample=sample, model=model,
-                                              acq=raw.get("acquisition") or {},
-                                              data_root=REPO / str(raw.get("data_root") or "DATA"))
+                data_root = REPO / str(raw.get("data_root") or "DATA")
+                self.session = T.TouchSession(
+                    d, sample=sample, model=model, acq=raw.get("acquisition") or {},
+                    data_root=data_root,
+                    n_targets=T.phantom_n_targets(raw, sample, data_root))
             except (Exception, SystemExit) as e:
                 self._err = str(e)
         self.refresh_view(select=self.session.next_target() if self.session else None)

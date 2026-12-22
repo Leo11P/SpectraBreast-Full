@@ -345,7 +345,7 @@ acquisition:
     floor_margin_mm: 5         # acquisition (planned poses + paths), base frame z
     # Robot tab (spectra/hw.py CartesianJog): lowest z any link or the end
     # effector may reach, robot base frame (z = 0: the robot's mounting plane)
-    jog_floor_mm: 120          # keyboard steps + moves to saved poses
+    jog_floor_mm: 30          # keyboard steps + moves to saved poses
     # controller continuous jog only (it brings the probe tip onto the sample):
     # the cassette lies at z ~ 6.5 mm (marker plane z 21.7 mm in the base on
     # 18-12 - 15.2 mm marker plane above the cassette bottom in its CAD) + 5 mm
@@ -536,8 +536,8 @@ calibration:
   # because with the flat face in the cone the point that stays still while
   # pivoting is on the axis, r*tan(alpha) BEHIND the centre of the face.
   probe:
-    tip_radius_mm: 4.14          # radius of the flat face (MEASURE IT!), needed to calibrate
-    cone_half_angle_deg: 45      # half-angle of the seat (45 = a 90 deg countersink)
+    tip_radius_mm: 1.15          # radius of the flat face (MEASURE IT!), needed to calibrate
+    cone_half_angle_deg: 9      # half-angle of the seat (45 = a 90 deg countersink)
     max_tilt_deg: 30             # advised max tilt from the mean pose (the probe shoulder may touch the seat)
     min_tilt_span_deg: 10        # warning below this excursion about either horizontal axis
     n_poses: 15                  # target poses per acquisition

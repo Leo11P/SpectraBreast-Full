@@ -6,7 +6,10 @@ held in a FIXED conical seat (a countersink) and the arm is pivoted by hand in
 drag mode. With a flat face of radius r in a cone of half-angle alpha, the point
 that stays still while pivoting is on the probe axis, r*tan(alpha) BEHIND the
 centre of the face (towards the body). So the pivot is solved first and the face
-centre is put back on the axis:
+centre is put back on the axis. With ``--jog`` (TUI: arm = controller) there is
+no drag mode: the TUI's controller jogs the arm about the tip (frame cadtip =
+this pivot from Probe.stl until tcp.json exists) and "save" / "quit" arrive on
+stdin (□ / ○ ○):
 
     offset   = -r * tan(alpha)                    (along the axis, mm)
     p_face^F = p_pivot^F - offset * a^F = p_pivot^F + r*tan(alpha) * a^F
@@ -358,8 +361,37 @@ def _draw(info_lines, warn_lines):
     return img
 
 
+def _stdin_commands():
+    """Commands from the TUI on stdin ("save", "quit"): a queue fed by a daemon
+    thread (works on Windows too, no select on a pipe there)."""
+    import queue
+    import threading
+    q = queue.Queue()
+
+    def reader():
+        try:
+            for line in sys.stdin:
+                if line.strip():
+                    q.put(line.strip().lower())
+        except Exception:
+            pass
+    threading.Thread(target=reader, daemon=True).start()
+    return q
+
+
+def _moving(robot):
+    """The arm is moving (robot state 2 or motion queued); False if unknown."""
+    try:
+        p = robot.robot_state_pkg
+        return int(p.robot_state) == 2 or int(p.mc_queue_len) > 0
+    except Exception:
+        return False
+
+
 def acquire(cfg):
-    """Drag mode; ENTER saves the flange pose (tool 0) of a pivot pose."""
+    """Drag mode (or, with calibration.probe.jog, the arm jogged from the TUI's
+    controller); ENTER - or "save" on stdin - saves the flange pose (tool 0) of a
+    pivot pose, q / ESC - or "quit" on stdin - ends."""
     import cv2 as cv
     if FAIRINO_DIR not in sys.path:
         sys.path.insert(0, FAIRINO_DIR)
@@ -387,20 +419,28 @@ def acquire(cfg):
         robot = robot_link.connect(A["robot_ip"], robot_module=Robot)
     except robot_link.NoRobotState as e:
         raise SystemExit(f"[probe] no robot state from {A['robot_ip']}: {e}") from None
+    # jog: the TUI moves the arm (controller, rotations about the tip of the CAD),
+    # this process only reads the poses; drag mode would refuse the servo motion
+    jog = bool(Pc.get("jog"))
     time.sleep(0.5)
     robot.RobotEnable(1)
-    robot.DragTeachSwitch(1)
+    robot.DragTeachSwitch(0 if jog else 1)
+    cmds = _stdin_commands()
+    how = ("JOG MODE: move the arm with the controller in the TUI (frame cadtip / probe: "
+           "rotations pivot on the tip), □ saves the pose" if jog
+           else "DRAG MODE on: move the arm by hand")
 
-    print(f"\n[probe] DRAG MODE on: keep the flat face in the conical seat and change the "
+    print(f"\n[probe] {how}. Keep the flat face in the conical seat and change the "
           f"orientation.\n  output folder: {save_dir}\n  ENTER = save the pose, q/ESC = quit. "
           f"Target: {target} poses, tilts within {max_tilt:g} deg of the mean, "
           f">= {min_span:g} deg of excursion about both horizontal axes.\n")
     win = "probe pivot (ENTER = save, q/ESC = quit)"
     cv.namedWindow(win, cv.WINDOW_NORMAL)
     mirror = _HubMirror()
-    mirror.status(f"probe calibration: drag mode ON, ENTER saves a pivot pose ({target} wanted)")
-    _phase("poses", f"pivot in the seat; ENTER saves a pose (0/{target})", k=0, n=target,
-           steps=["poses", "done"])
+    mirror.status(f"probe calibration: {'jog' if jog else 'drag mode ON'}, "
+                  f"{'□ / ' if jog else ''}ENTER saves a pivot pose ({target} wanted)")
+    _phase("poses", f"pivot in the seat; {'□ / ' if jog else ''}ENTER saves a pose "
+           f"(0/{target})", k=0, n=target, steps=["poses", "done"])
     Rs, saved = [], 0
     flash, flash_until = "", 0.0
     try:
@@ -427,9 +467,19 @@ def acquire(cfg):
                 warn.append(flash)
             cv.imshow(win, _draw(info, warn))
             key = cv.waitKey(50) & 0xFF
-            if cv.getWindowProperty(win, cv.WND_PROP_VISIBLE) < 1 or key in KEY_QUIT:
+            cmd = ""
+            while not cmds.empty():
+                cmd = cmds.get_nowait()
+                if cmd == "quit":
+                    break
+            if (cv.getWindowProperty(win, cv.WND_PROP_VISIBLE) < 1 or key in KEY_QUIT
+                    or cmd == "quit"):
                 break
-            if key not in KEY_SAVE:
+            if key not in KEY_SAVE and cmd != "save":
+                continue
+            if jog and _moving(robot):
+                print("  [WAIT] the arm is moving: release the stick, then save -> NOT saved")
+                flash, flash_until = "Arm moving: release the stick, then save", time.time() + 1.5
                 continue
             if cur is None or not any(abs(v) > 1e-9 for v in cur):
                 print(f"  [ERROR] flange pose read failed ({res}) -> NOT saved")
